@@ -1,0 +1,41 @@
+{
+  "status": "success",
+  "collection": [
+    "market:fallback:URLError",
+    "news:fallback:URLError",
+    "onchain:fallback:URLError"
+  ],
+  "steps": [
+    {
+      "name": "parse_input",
+      "status": "success"
+    },
+    {
+      "name": "collect_evidence",
+      "status": "success",
+      "details": [
+        "market:fallback:URLError",
+        "news:fallback:URLError",
+        "onchain:fallback:URLError"
+      ]
+    },
+    {
+      "name": "calculate_indicators",
+      "status": "success"
+    },
+    {
+      "name": "validate_evidence",
+      "status": "success",
+      "error_count": 0
+    },
+    {
+      "name": "llm_reasoning",
+      "status": "offline_fallback"
+    },
+    {
+      "name": "generate_report",
+      "status": "success"
+    }
+  ],
+  "duration_ms": 148.24
+}

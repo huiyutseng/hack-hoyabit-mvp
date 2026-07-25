@@ -1,0 +1,8 @@
+{
+  "status": "success",
+  "steps": [
+    "parse_input",
+    "load_mock_evidence",
+    "generate_report"
+  ]
+}

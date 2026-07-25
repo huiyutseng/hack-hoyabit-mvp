@@ -1,0 +1,4 @@
+interface:
+  display_name: "Video Solution Architect"
+  short_description: "Design high-level end-to-end video and AI solution architectures"
+  default_prompt: "Act as a senior Solution Architect. Design a high-level end-to-end reference architecture with logical zones, component responsibilities, explicit video/metadata/control/storage flows, protocols, scalability, operability, Mermaid output, and a formal enterprise architecture image."

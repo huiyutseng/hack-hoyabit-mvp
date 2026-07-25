@@ -1,0 +1,67 @@
+[
+  {
+    "evidence_id": "EV-001",
+    "source": "MockMarket",
+    "source_url": "https://example.com/market",
+    "fetched_at": "2026-07-25T01:26:41.757500+00:00",
+    "data_type": "market",
+    "coin": "ETH",
+    "time_range": "14d",
+    "content": {
+      "return_pct": 10.0,
+      "rsi": 85.7143,
+      "volatility_pct": 0.7653
+    },
+    "reliability_score": 0.8,
+    "content_reference": {
+      "summary": {
+        "return_pct": 10.0,
+        "rsi": 85.7143,
+        "volatility_pct": 0.7653
+      },
+      "time_range": "14d"
+    },
+    "related_claim": "ETH market evidence used in the market analysis"
+  },
+  {
+    "evidence_id": "EV-002",
+    "source": "MockNews",
+    "source_url": "https://example.com/news",
+    "fetched_at": "2026-07-25T01:26:41.758502+00:00",
+    "data_type": "news",
+    "coin": "ETH",
+    "time_range": "14d",
+    "content": {
+      "headline": "Network activity remains elevated",
+      "sentiment": "positive"
+    },
+    "reliability_score": 0.6,
+    "content_reference": {
+      "summary": {
+        "headline": "Network activity remains elevated",
+        "sentiment": "positive"
+      },
+      "time_range": "14d"
+    },
+    "related_claim": "ETH news evidence used in the market analysis"
+  },
+  {
+    "evidence_id": "EV-ONCHAIN-ETH-FALLBACK",
+    "source": "Offline chain fixture",
+    "source_url": "https://example.com/onchain",
+    "fetched_at": "2026-07-25T01:26:41.833578+00:00",
+    "data_type": "onchain",
+    "coin": "ETH",
+    "time_range": "current",
+    "content": {
+      "status": "unavailable",
+      "reason": "URLError"
+    },
+    "reliability_score": 0.2,
+    "content_reference": {
+      "fallback": true,
+      "error_type": "URLError"
+    },
+    "related_claim": "On-chain signal unavailable for ETH; do not treat fallback as live evidence"
+  }
+]

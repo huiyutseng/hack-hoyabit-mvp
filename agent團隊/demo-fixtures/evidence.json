@@ -1,0 +1,5 @@
+[
+  {"evidence_id":"EV-001","source":"CoinGecko","source_url":"https://www.coingecko.com/en/coins/ethereum","fetched_at":"2026-07-24T00:00:00+00:00","data_type":"market","coin":"ETH","time_range":"14d","content":{"return_pct":10.0},"reliability_score":0.9},
+  {"evidence_id":"EV-002","source":"News RSS","source_url":"https://news.google.com/rss/search?q=Ethereum","fetched_at":"2026-07-24T00:00:00+00:00","data_type":"news","coin":"ETH","time_range":"14d","content":{"sentiment":"positive"},"reliability_score":0.6},
+  {"evidence_id":"EV-003","source":"Social fallback","source_url":"https://example.com/social","fetched_at":"2026-07-24T00:00:00+00:00","data_type":"social","coin":"ETH","time_range":"14d","content":{"sentiment":"mixed"},"reliability_score":0.35}
+]

@@ -1,0 +1,1 @@
+{"status":"success","mode":"offline_fixture","steps":[{"name":"parse_input","status":"success"},{"name":"collect_evidence","status":"fallback"},{"name":"validate_evidence","status":"success"},{"name":"generate_report","status":"success"}],"duration_ms":120}
