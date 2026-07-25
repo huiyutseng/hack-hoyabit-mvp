@@ -1,12 +1,10 @@
-"""Real LLM reasoning adapter using the OpenAI Responses REST API.
-
-The adapter is optional in tests. Set OPENAI_API_KEY to enable it.
-"""
+"""Provider-neutral LLM reasoning adapters for Gemini and OpenAI."""
 
 from __future__ import annotations
 
 import json
 import os
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
@@ -34,7 +32,55 @@ def build_prompt(coin: str, question: str, evidence: list[dict]) -> str:
             + json.dumps({"coin": coin, "question": question, "evidence": evidence}, ensure_ascii=False))
 
 
-def analyze_with_llm(coin: str, question: str, evidence: list[dict]) -> dict:
+def configured_provider() -> str:
+    """Return the explicitly selected provider, or infer one from available keys."""
+    provider = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if not provider:
+        if os.getenv("GEMINI_API_KEY"):
+            return "gemini"
+        if os.getenv("OPENAI_API_KEY"):
+            return "openai"
+        return "none"
+    if provider not in {"gemini", "openai", "none"}:
+        raise ValueError(f"Unsupported LLM_PROVIDER: {provider}")
+    return provider
+
+
+def llm_is_configured() -> bool:
+    provider = configured_provider()
+    return (
+        provider == "gemini" and bool(os.getenv("GEMINI_API_KEY"))
+    ) or (
+        provider == "openai" and bool(os.getenv("OPENAI_API_KEY"))
+    )
+
+
+def llm_runtime_info() -> dict:
+    provider = configured_provider()
+    model = (
+        os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+        if provider == "gemini"
+        else os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        if provider == "openai"
+        else None
+    )
+    return {"provider": provider, "model": model}
+
+
+def _parse_json_output(output_text: str | None) -> dict:
+    if not output_text:
+        raise ValueError("LLM response contained no structured output")
+    result = json.loads(output_text)
+    missing = set(ANALYSIS_SCHEMA["required"]) - set(result)
+    if missing:
+        raise ValueError(f"LLM response missing required fields: {sorted(missing)}")
+    confidence = result.get("confidence")
+    if not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+        raise ValueError("LLM confidence must be between 0 and 1")
+    return result
+
+
+def _analyze_openai(coin: str, question: str, evidence: list[dict]) -> dict:
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY is not configured")
@@ -54,7 +100,56 @@ def analyze_with_llm(coin: str, question: str, evidence: list[dict]) -> dict:
                 if content.get("type") in {"output_text", "text"}:
                     output_text = content.get("text")
                     break
-    if not output_text:
-        raise ValueError("LLM response contained no structured output")
-    return json.loads(output_text)
+    return _parse_json_output(output_text)
 
+
+def _analyze_gemini(coin: str, question: str, evidence: list[dict]) -> dict:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+    model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+    payload = {
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": build_prompt(coin, question, evidence)}],
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseJsonSchema": ANALYSIS_SCHEMA,
+            "temperature": 0.2,
+        },
+    }
+    endpoint = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{quote(model, safe='')}:generateContent"
+    )
+    request = Request(
+        endpoint,
+        data=json.dumps(payload).encode(),
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": "hoyabit-market-research-agent/1.0",
+        },
+        method="POST",
+    )
+    with urlopen(request, timeout=60) as response:
+        raw = json.loads(response.read().decode())
+    candidates = raw.get("candidates", [])
+    if not candidates:
+        reason = raw.get("promptFeedback", {}).get("blockReason", "no candidates")
+        raise ValueError(f"Gemini response blocked or empty: {reason}")
+    parts = candidates[0].get("content", {}).get("parts", [])
+    output_text = "".join(part.get("text", "") for part in parts)
+    return _parse_json_output(output_text)
+
+
+def analyze_with_llm(coin: str, question: str, evidence: list[dict]) -> dict:
+    provider = configured_provider()
+    if provider == "gemini":
+        return _analyze_gemini(coin, question, evidence)
+    if provider == "openai":
+        return _analyze_openai(coin, question, evidence)
+    raise RuntimeError("No LLM provider is configured")

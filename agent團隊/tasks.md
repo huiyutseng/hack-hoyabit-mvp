@@ -68,3 +68,12 @@
 - 已驗收：10 tests passed
 - 真實模式煙霧測試：流程成功，但本機網路政策使三個外部來源均 fallback；Execution Log 已明確記錄 fallback 原因
 - 待現場設定：主辦方 OHLCV CSV、`OPENAI_API_KEY`、可用的鏈上／新聞網路環境
+
+## Production-readiness execution
+
+- 真實外部 API：CoinGecko、Google News RSS、Ethereum chain、Hacker News Algolia 均已 live 驗證成功
+- 真實 OHLCV：BTC、ETH、SOL、BNB、XRP 各 1,826 筆；來源為 Binance public market-data，明確標記為非主辦方資料包
+- 社群：Reddit／Bluesky 被 HTTP 層阻擋時，自動切換 Hacker News Algolia；live 驗證 25 筆成功
+- AWS：Lambda + Function URL + CloudFormation + Secrets Manager 設計與 216KB deployment package 已完成；部署被未設定 AWS credentials 阻擋
+- LLM：Responses API adapter 與失敗 fallback 已完成；真實呼叫被未設定 `OPENAI_API_KEY` 阻擋
+- Demo：新版 Web UI 已用瀏覽器執行真實四來源流程，完成首頁與結果備援截圖；正式影片仍需使用本機 Game Bar 錄製

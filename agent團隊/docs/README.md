@@ -21,11 +21,16 @@ python -m src.app
 目前 CoinGecko Demo 介面與 Google News RSS 不要求 API Key。若要啟用真正的 LLM 推理，請複製 `.env.example` 成 `.env`（不要提交到 Git）：
 
 ```text
-LLM_API_KEY=your_key_here
-NEWS_API_KEY=your_key_here
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_key_here
+GEMINI_MODEL=gemini-3.6-flash
+
+# Alternative provider
+OPENAI_API_KEY=your_key_here
+OPENAI_MODEL=gpt-4o-mini
 ```
 
-`OPENAI_API_KEY` 存在時，Web Demo 會以 `run(..., use_llm=True)` 呼叫 Responses API；LLM 必須輸出結構化的市場判斷、事實、推論、反方證據、信心與 Evidence ID。官方 API 使用 Responses API 的結構化輸出格式，正式模式會將 `store` 設為 `false`。
+設定 `LLM_PROVIDER=gemini` 與 `GEMINI_API_KEY` 後，Web Demo 會自動啟用 Gemini 結構化 JSON 推理；未設定 Key 或呼叫失敗時，Orchestrator 會保留 deterministic fallback。若改用 OpenAI，設定 `LLM_PROVIDER=openai` 與 `OPENAI_API_KEY`。
 
 若要使用主辦方五年 OHLCV CSV：
 
@@ -71,3 +76,19 @@ flowchart LR
 - 技術指標基於示範價格序列，尚未接入完整歷史 OHLCV 計算。
 - RSS 內容可能受來源格式與網路狀態影響。
 - 報告是研究輔助，不是投資建議。
+
+## AWS 部署
+
+先完成 `aws login`，若已在 Secrets Manager 建立 LLM Key，取得其 ARN 後執行：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\aws\deploy.ps1 -Region ap-northeast-1 -LLMProvider gemini -LLMSecretArn "arn:aws:secretsmanager:..."
+```
+
+Secrets Manager 的 SecretString 建議使用 JSON：
+
+```json
+{"LLM_PROVIDER":"gemini","GEMINI_API_KEY":"your_key_here","GEMINI_MODEL":"gemini-3.6-flash"}
+```
+
+腳本會建立 Lambda、公開 Function URL、CloudWatch Logs、IAM Role 與必要權限。架構與風險請見 `docs/aws-architecture.md`。

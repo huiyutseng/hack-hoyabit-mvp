@@ -109,12 +109,121 @@ def fetch_onchain(coin: str = "ETH") -> Evidence:
     )
 
 
+def fetch_social_reddit(coin: str = "ETH") -> Evidence:
+    """Fetch recent public Reddit discussions and derive a transparent title-based signal."""
+    coin = coin.upper()
+    url = f"https://www.reddit.com/search.json?q={quote(coin + ' crypto')}&sort=new&t=week&limit=25"
+    payload = _get_json(url)
+    posts = []
+    positive_words = {"bull", "bullish", "gain", "gains", "surge", "breakout", "adoption", "upgrade"}
+    negative_words = {"bear", "bearish", "loss", "losses", "drop", "crash", "hack", "exploit"}
+    positive = negative = 0
+    for child in payload.get("data", {}).get("children", []):
+        data = child.get("data", {})
+        title = data.get("title", "")
+        words = {word.strip(".,!?():[]\"").lower() for word in title.split()}
+        positive += len(words & positive_words)
+        negative += len(words & negative_words)
+        posts.append({
+            "title": title,
+            "url": "https://www.reddit.com" + data.get("permalink", ""),
+            "created_utc": data.get("created_utc"),
+            "score": data.get("score", 0),
+            "comments": data.get("num_comments", 0),
+        })
+    if not posts:
+        raise ValueError("Reddit returned no public posts")
+    sentiment = "positive" if positive > negative else "negative" if negative > positive else "mixed"
+    return Evidence(
+        f"EV-SOCIAL-{coin}-001", "Reddit public search", url, datetime.now(timezone.utc).isoformat(),
+        "social", coin, "7d", {"sentiment": sentiment, "positive_terms": positive, "negative_terms": negative, "posts": posts}, 0.45,
+        {"endpoint": url, "query": f"{coin} crypto", "post_count": len(posts), "posts": posts}, f"Public discussion tone and attention for {coin}"
+    )
+
+
+def fetch_social_bluesky(coin: str = "ETH") -> Evidence:
+    """Fetch public Bluesky posts without an API key."""
+    coin = coin.upper()
+    url = f"https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={quote(coin + ' crypto')}&sort=latest&limit=25"
+    payload = _get_json(url)
+    posts = []
+    positive_words = {"bull", "bullish", "gain", "gains", "surge", "breakout", "adoption", "upgrade"}
+    negative_words = {"bear", "bearish", "loss", "losses", "drop", "crash", "hack", "exploit"}
+    positive = negative = 0
+    for item in payload.get("posts", []):
+        text = item.get("record", {}).get("text", "")
+        words = {word.strip(".,!?():[]\"").lower() for word in text.split()}
+        positive += len(words & positive_words)
+        negative += len(words & negative_words)
+        handle = item.get("author", {}).get("handle", "")
+        rkey = item.get("uri", "").rsplit("/", 1)[-1]
+        posts.append({
+            "text": text[:500],
+            "url": f"https://bsky.app/profile/{handle}/post/{rkey}" if handle and rkey else "",
+            "indexed_at": item.get("indexedAt"),
+            "likes": item.get("likeCount", 0),
+            "replies": item.get("replyCount", 0),
+            "reposts": item.get("repostCount", 0),
+        })
+    if not posts:
+        raise ValueError("Bluesky returned no public posts")
+    sentiment = "positive" if positive > negative else "negative" if negative > positive else "mixed"
+    return Evidence(
+        f"EV-SOCIAL-{coin}-BSKY-001", "Bluesky public search", url, datetime.now(timezone.utc).isoformat(),
+        "social", coin, "recent", {"sentiment": sentiment, "positive_terms": positive, "negative_terms": negative, "posts": posts}, 0.45,
+        {"endpoint": url, "query": f"{coin} crypto", "post_count": len(posts), "posts": posts}, f"Public discussion tone and attention for {coin}"
+    )
+
+
+def fetch_social_hackernews(coin: str = "ETH") -> Evidence:
+    """Fetch recent Hacker News stories/comments as a public discussion signal."""
+    coin = coin.upper()
+    url = f"https://hn.algolia.com/api/v1/search_by_date?query={quote(coin + ' crypto')}&tags=(story,comment)&hitsPerPage=25"
+    payload = _get_json(url)
+    posts = []
+    positive_words = {"bull", "bullish", "gain", "gains", "surge", "breakout", "adoption", "upgrade"}
+    negative_words = {"bear", "bearish", "loss", "losses", "drop", "crash", "hack", "exploit"}
+    positive = negative = 0
+    for hit in payload.get("hits", []):
+        text = hit.get("title") or hit.get("story_title") or hit.get("comment_text") or ""
+        words = {word.strip(".,!?():[]\"").lower() for word in text.split()}
+        positive += len(words & positive_words)
+        negative += len(words & negative_words)
+        object_id = hit.get("objectID", "")
+        posts.append({
+            "text": text[:500],
+            "url": hit.get("url") or f"https://news.ycombinator.com/item?id={object_id}",
+            "created_at": hit.get("created_at"),
+            "points": hit.get("points") or 0,
+            "comments": hit.get("num_comments") or 0,
+        })
+    if not posts:
+        raise ValueError("Hacker News returned no public discussions")
+    sentiment = "positive" if positive > negative else "negative" if negative > positive else "mixed"
+    return Evidence(
+        f"EV-SOCIAL-{coin}-HN-001", "Hacker News Algolia search", url, datetime.now(timezone.utc).isoformat(),
+        "social", coin, "recent", {"sentiment": sentiment, "positive_terms": positive, "negative_terms": negative, "posts": posts}, 0.50,
+        {"endpoint": url, "query": f"{coin} crypto", "post_count": len(posts), "posts": posts}, f"Public technical-community discussion tone for {coin}"
+    )
+
+
+def fetch_social(coin: str = "ETH") -> Evidence:
+    """Try independent public social providers before allowing the orchestrator to fallback."""
+    try:
+        return fetch_social_reddit(coin)
+    except Exception:
+        try:
+            return fetch_social_bluesky(coin)
+        except Exception:
+            return fetch_social_hackernews(coin)
+
+
 def collect_evidence(coin: str = "ETH", live: bool = False) -> tuple[list[Evidence], list[str]]:
     """Collect live data when requested, otherwise use deterministic fallback."""
     if not live:
         return mock_evidence(coin), ["mock_mode"]
     evidence, log = [], []
-    for label, loader in (("market", fetch_coingecko), ("news", fetch_news_rss), ("onchain", fetch_onchain)):
+    for label, loader in (("market", fetch_coingecko), ("news", fetch_news_rss), ("onchain", fetch_onchain), ("social", fetch_social)):
         try:
             evidence.append(loader(coin))
             log.append(f"{label}:success")
