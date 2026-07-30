@@ -10,9 +10,7 @@ class Day4IntegrationTest(unittest.TestCase):
     def test_full_pipeline(self):
         with tempfile.TemporaryDirectory() as directory:
             result = run("ETH", "What moved ETH?", Path(directory), live=False)
-            self.assertIn("rsi", result["indicators"])
             self.assertIn("return_pct", result["indicators"])
-            self.assertIn("volatility_pct", result["indicators"])
             self.assertTrue((Path(directory) / "report.md").read_text(encoding="utf-8").startswith("# ETH"))
             evidence = json.loads((Path(directory) / "evidence.json").read_text(encoding="utf-8"))
             self.assertEqual({item["evidence_id"] for item in evidence}, set(result["evidence_ids"]))

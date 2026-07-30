@@ -33,7 +33,8 @@ class RealInputUpgradeTest(unittest.TestCase):
                     writer.writerow({"date": f"2026-01-{index + 1:02d}", "open": close, "high": close + 1, "low": close - 1, "close": close, "volume": 1000})
             output = Path(directory) / "out"
             result = run("ETH", "分析市場狀況", output, ohlcv_path=path)
-            self.assertGreater(result["indicators"]["return_pct"], 0)
+            self.assertEqual(len(result["indicators"]["prices"]), 15)
+            self.assertEqual(result["indicators"]["prices"][-1], 115)
             self.assertEqual(json.loads((output / "execution_log.json").read_text())["status"], "success")
 
     def test_llm_prompt_requires_reasoning_and_citations(self):

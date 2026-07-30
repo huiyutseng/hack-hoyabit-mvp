@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import lambda_handler
-from src.day2_sources import fetch_social_bluesky, fetch_social_hackernews, fetch_social_reddit
+from src.day2_sources import fetch_funding_rate, fetch_long_short_ratio, fetch_onchain, fetch_social_bluesky, fetch_social_hackernews, fetch_social_reddit, fetch_vegas_signal, fetch_whale_wallets
 from src.orchestrator import run
 
 
@@ -44,6 +44,93 @@ class ProductionReadinessTest(unittest.TestCase):
         evidence = fetch_social_hackernews("ETH")
         self.assertEqual(evidence.source, "Hacker News Algolia search")
         self.assertEqual(evidence.content_reference["post_count"], 1)
+
+    @patch("src.day2_sources._get_json")
+    def test_funding_rate_adapter_flags_long_crowding(self, mock_get):
+        mock_get.return_value = {"symbol": "ETHUSDT", "markPrice": "3200.5", "lastFundingRate": "0.0005", "nextFundingTime": 1234567890000}
+        evidence = fetch_funding_rate("ETH")
+        self.assertEqual(evidence.data_type, "derivatives")
+        self.assertEqual(evidence.content["bias"], "long_crowded")
+        self.assertAlmostEqual(evidence.content["funding_rate_pct"], 0.05)
+
+    @patch("src.day2_sources._get_json")
+    def test_funding_rate_adapter_flags_short_crowding(self, mock_get):
+        mock_get.return_value = {"symbol": "ETHUSDT", "markPrice": "3200.5", "lastFundingRate": "-0.0007", "nextFundingTime": 1234567890000}
+        evidence = fetch_funding_rate("ETH")
+        self.assertEqual(evidence.content["bias"], "short_crowded")
+
+    @patch("src.day2_sources._get_json")
+    def test_whale_wallets_btc_uses_blockchain_info(self, mock_get):
+        mock_get.return_value = {
+            "34xp4vRoCGJym3xR7yCVPFHoCNxv4Twseo": {"final_balance": 24859759064156},
+            "3M219KR5vEneNb47ewrPfWyb5jQ2DjxRP6": {"final_balance": 17619685912025},
+        }
+        evidence = fetch_whale_wallets("BTC")
+        self.assertEqual(evidence.data_type, "whale")
+        self.assertEqual(len(evidence.content["wallets"]), 2)
+        self.assertAlmostEqual(evidence.content["wallets"][0]["balance"], 248597.5906, places=2)
+
+    @patch("src.day2_sources._post_json")
+    def test_whale_wallets_eth_uses_public_rpc(self, mock_post):
+        mock_post.return_value = {"jsonrpc": "2.0", "id": 1, "result": hex(int(1996008 * 1e18))}
+        evidence = fetch_whale_wallets("ETH")
+        self.assertEqual(evidence.content["wallets"][0]["balance"], 1996008.0)
+
+    def test_whale_wallets_unsupported_for_sol_and_xrp(self):
+        for coin in ("SOL", "XRP"):
+            with self.assertRaises(NotImplementedError):
+                fetch_whale_wallets(coin)
+
+    @patch("src.day2_sources._get_json")
+    def test_long_short_ratio_flags_long_dominant_bias(self, mock_get):
+        mock_get.return_value = [
+            {"symbol": "ETHUSDT", "longAccount": "0.60", "shortAccount": "0.40", "longShortRatio": "1.5", "timestamp": 1785214800000 + i * 3600000}
+            for i in range(24)
+        ]
+        evidence = fetch_long_short_ratio("ETH")
+        self.assertEqual(evidence.data_type, "long_short_ratio")
+        self.assertEqual(evidence.content["bias"], "long_dominant")
+        self.assertEqual(evidence.content["consistency_pct"], 100.0)
+        self.assertEqual(evidence.content["current"]["long_pct"], 60.0)
+
+    @patch("src.day2_sources._get_json")
+    def test_long_short_ratio_consistency_reflects_mixed_history(self, mock_get):
+        rows = [
+            {"symbol": "ETHUSDT", "longAccount": "0.60", "shortAccount": "0.40", "longShortRatio": "1.5", "timestamp": 1785214800000},
+            {"symbol": "ETHUSDT", "longAccount": "0.40", "shortAccount": "0.60", "longShortRatio": "0.667", "timestamp": 1785218400000},
+            {"symbol": "ETHUSDT", "longAccount": "0.60", "shortAccount": "0.40", "longShortRatio": "1.5", "timestamp": 1785222000000},
+        ]
+        mock_get.return_value = rows
+        evidence = fetch_long_short_ratio("ETH")
+        # current is long-dominant (last row); only 2 of 3 rows agree
+        self.assertAlmostEqual(evidence.content["consistency_pct"], 66.7, places=1)
+
+    @patch("src.day2_sources._get_json")
+    def test_vegas_signal_runs_both_timeframes(self, mock_get):
+        price = 100.0
+        rows = []
+        for i in range(1000):
+            price *= 1.001
+            rows.append([i, price, price * 1.001, price * 0.999, price, 1000.0, i, "0", 1, "0", "0", "0"])
+        mock_get.return_value = rows
+        evidence = fetch_vegas_signal("ETH")
+        self.assertEqual(evidence.data_type, "vegas_channel")
+        self.assertEqual(evidence.content["4h"]["trend"], "bullish_aligned")
+        self.assertEqual(evidence.content["1h"]["trend"], "bullish_aligned")
+
+    @patch("src.day2_sources._post_json")
+    def test_onchain_eth_raises_on_provider_error_instead_of_storing_it(self, mock_post):
+        # Regression test: the RPC provider can return a JSON-RPC error envelope with no
+        # "result"; the old Etherscan-based code stored provider error text as if it were data.
+        mock_post.return_value = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "unauthorized"}}
+        with self.assertRaises(ValueError):
+            fetch_onchain("ETH")
+
+    @patch("src.day2_sources._post_json")
+    def test_onchain_eth_uses_public_rpc_block_number(self, mock_post):
+        mock_post.return_value = {"jsonrpc": "2.0", "id": 1, "result": "0x18715cf"}
+        evidence = fetch_onchain("ETH")
+        self.assertEqual(evidence.content["latest_block_hex"], "0x18715cf")
 
     @patch("src.orchestrator.analyze_with_llm", side_effect=RuntimeError("provider unavailable"))
     def test_llm_failure_is_logged_and_falls_back(self, _):

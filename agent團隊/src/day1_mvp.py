@@ -48,6 +48,34 @@ def mock_evidence(coin: str = "ETH") -> list[Evidence]:
             "EV-003", "MockSocial", "https://example.com/social", now,
             "social", coin, "14d", {"sentiment": "mixed", "confidence": 0.45}, 0.35
         ),
+        Evidence(
+            "EV-004", "MockDerivatives", "https://example.com/derivatives", now,
+            "derivatives", coin, "current", {"symbol": f"{coin}USDT", "funding_rate_pct": 0.008, "bias": "balanced"}, 0.75
+        ),
+        Evidence(
+            "EV-005", "MockWhaleWatch", "https://example.com/whale", now,
+            "whale", coin, "current", {"wallets": [
+                {"label": "Demo Exchange Wallet", "address": "0xDEMO0000000000000000000000000000000000", "balance": 500000, "explorer_url": "https://example.com/whale"},
+            ], "note": "Demo fixture only"}, 0.65
+        ),
+        Evidence(
+            "EV-006", "MockVegasChannel", "https://example.com/vegas", now,
+            "vegas_channel", coin, "4h trend / 1h execution", {
+                "symbol": f"{coin}USDT", "trend_timeframe": "4h", "execution_timeframe": "1h",
+                "4h": {"trend": "bullish_aligned", "tunnel_top": None, "tunnel_bottom": None, "in_tunnel": True, "rsi": 55.0, "volume_spike": False, "last_signal": None, "bars_since_signal": None},
+                "1h": {"trend": "mixed", "tunnel_top": None, "tunnel_bottom": None, "in_tunnel": False, "rsi": 48.0, "volume_spike": False, "last_signal": None, "bars_since_signal": None},
+                "alignment": {"passed": False, "4h_direction": "long", "1h_direction": "neutral", "note": "4h為多頭，1h為訊號不一(mixed)，方向不一致"},
+            }, 0.70
+        ),
+        Evidence(
+            "EV-007", "MockLongShortRatio", "https://example.com/long_short_ratio", now,
+            "long_short_ratio", coin, "last 24x1h", {
+                "symbol": f"{coin}USDT", "period": "1h",
+                "history": [{"time": now, "long_pct": 55.0, "short_pct": 45.0, "ratio": 1.2222}],
+                "current": {"time": now, "long_pct": 55.0, "short_pct": 45.0, "ratio": 1.2222},
+                "bias": "long_dominant", "consistency_pct": 80.0,
+            }, 0.70
+        ),
     ]
 
 
