@@ -1,10 +1,22 @@
 {
   "status": "success",
   "collection": [
-    "market:fallback:URLError",
-    "news:fallback:URLError",
-    "onchain:fallback:URLError"
+    "market:success",
+    "news:success",
+    "macro:success",
+    "announcement:success",
+    "onchain:success",
+    "social:success",
+    "derivatives:success",
+    "whale:success",
+    "vegas_channel:success",
+    "long_short_ratio:success"
   ],
+  "time_budget": {
+    "budget_seconds": 300.0,
+    "llm_seconds_remaining_at_decision": 293.8,
+    "sources_skipped_by_watchdog": []
+  },
   "steps": [
     {
       "name": "parse_input",
@@ -14,9 +26,16 @@
       "name": "collect_evidence",
       "status": "success",
       "details": [
-        "market:fallback:URLError",
-        "news:fallback:URLError",
-        "onchain:fallback:URLError"
+        "market:success",
+        "news:success",
+        "macro:success",
+        "announcement:success",
+        "onchain:success",
+        "social:success",
+        "derivatives:success",
+        "whale:success",
+        "vegas_channel:success",
+        "long_short_ratio:success"
       ]
     },
     {
@@ -30,12 +49,14 @@
     },
     {
       "name": "llm_reasoning",
-      "status": "offline_fallback"
+      "status": "success",
+      "provider": "gemini",
+      "model": "gemini-3.6-flash"
     },
     {
       "name": "generate_report",
       "status": "success"
     }
   ],
-  "duration_ms": 148.24
+  "duration_ms": 24217.07
 }

@@ -33,20 +33,39 @@ class Evidence:
             self.related_claim = f"{self.coin} {self.data_type} evidence used in the market analysis"
 
 
+# Per-coin scale factors so an offline demo still produces a differentiated comparison instead of a
+# table of identical numbers. These are fixtures, not observations -- every record below is labelled
+# "Mock*" and carries an example.com source_url so it can never be mistaken for live evidence.
+_MOCK_SCALE = {"BTC": 6.0, "ETH": 3.0, "SOL": 1.4, "BNB": 1.1, "XRP": 0.8}
+
+
 def mock_evidence(coin: str = "ETH") -> list[Evidence]:
     now = datetime.now(timezone.utc).isoformat()
+    scale = _MOCK_SCALE.get(coin.upper(), 1.0)
+    prices = [round(100 * scale * (1 + 0.006 * index), 2) for index in range(14)]
+    volumes = [round(1_000_000_000 * scale * (1 + 0.02 * (index % 5)), 2) for index in range(14)]
+    dates = [f"2026-01-{index + 1:02d}" for index in range(14)]
     return [
         Evidence(
             "EV-001", "MockMarket", "https://example.com/market", now,
-            "market", coin, "14d", {"return_pct": 8.2, "rsi": 61.4}, 0.80
+            "market", coin, "14d",
+            {"return_pct": 8.2, "rsi": 61.4, "start_price": prices[0], "end_price": prices[-1],
+             "prices": prices, "volumes": volumes, "dates": dates}, 0.80
         ),
         Evidence(
             "EV-002", "MockNews", "https://example.com/news", now,
-            "news", coin, "14d", {"headline": "Network activity remains elevated", "sentiment": "positive"}, 0.60
+            "news", coin, "14d", {"headline": "Network activity remains elevated", "sentiment": "positive",
+             "items": [{"title": f"{coin} network activity remains elevated", "url": "https://example.com/news/1", "published": ""},
+                       {"title": f"{coin} developer activity steady week over week", "url": "https://example.com/news/2", "published": ""}]}, 0.60
         ),
         Evidence(
             "EV-003", "MockSocial", "https://example.com/social", now,
-            "social", coin, "14d", {"sentiment": "mixed", "confidence": 0.45}, 0.35
+            "social", coin, "14d", {"sentiment": "mixed", "confidence": 0.45,
+             "positive_terms": 3, "negative_terms": 3,
+             "posts": [{"title": f"{coin} adoption thread", "url": "https://example.com/social/1", "score": 12,
+                        "comments": 4, "matched_positive": ["adoption"], "matched_negative": []},
+                       {"title": f"{coin} drop discussion", "url": "https://example.com/social/2", "score": 7,
+                        "comments": 2, "matched_positive": [], "matched_negative": ["drop"]}]}, 0.35
         ),
         Evidence(
             "EV-004", "MockDerivatives", "https://example.com/derivatives", now,
@@ -75,6 +94,26 @@ def mock_evidence(coin: str = "ETH") -> list[Evidence]:
                 "current": {"time": now, "long_pct": 55.0, "short_pct": 45.0, "ratio": 1.2222},
                 "bias": "long_dominant", "consistency_pct": 80.0,
             }, 0.70
+        ),
+        Evidence(
+            "EV-008", "MockMacro", "https://example.com/macro", now,
+            "macro", coin, "14d", {
+                "fear_greed_value": 52, "fear_greed_classification": "Neutral",
+                "fear_greed_history": [{"time": "2026-01-01", "value": 47, "classification": "Neutral"},
+                                       {"time": "2026-01-14", "value": 52, "classification": "Neutral"}],
+                "fear_greed_change_14d": 5, "risk_appetite_direction": "risk_appetite_stable",
+                "scope": "crypto market-wide (not coin-specific)",
+                "fed_releases": [{"title": "Federal Reserve issues FOMC statement", "url": "https://example.com/fomc", "published": ""}],
+                "latest_fomc_release": {"title": "Federal Reserve issues FOMC statement", "url": "https://example.com/fomc", "published": ""},
+                "fed_status": "available",
+            }, 0.80
+        ),
+        Evidence(
+            "EV-009", "MockOfficialAnnouncements", "https://example.com/announcement", now,
+            "announcement", coin, "recent", {
+                "items": [{"title": f"{coin} protocol update published", "url": "https://example.com/announcement/1", "published": ""}],
+                "first_party": True, "note": "Demo fixture only",
+            }, 0.85
         ),
     ]
 

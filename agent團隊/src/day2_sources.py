@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -38,6 +40,24 @@ WHALE_EXPLORER_URL = {
     "ETH": "https://etherscan.io/address/{address}",
     "BNB": "https://bscscan.com/address/{address}",
 }
+
+# Official project feeds, probed 2026-07-31. ETH/BTC/SOL publish a real first-party feed.
+# Ripple and BNB Chain do not expose a working public RSS/Atom endpoint (ripple.com/insights/feed
+# is 404; bnbchain.org/en/blog/feed serves HTML; binance.com announcement feeds answer 202 with an
+# empty body behind bot protection), so those two fall back to a Google News feed *restricted to the
+# official domains*. That is second-hand syndication, not a first-party feed -- it is labelled and
+# scored differently below so the distinction stays visible in the evidence table.
+OFFICIAL_FEEDS = {
+    "ETH": [("Ethereum Foundation Blog", "https://blog.ethereum.org/en/feed.xml", True)],
+    "BTC": [("Bitcoin Optech Newsletter", "https://bitcoinops.org/feed.xml", True)],
+    "SOL": [("Solana Official News", "https://solana.com/news/rss.xml", True)],
+    "XRP": [("Google News (restricted to ripple.com / xrpl.org)",
+             "https://news.google.com/rss/search?q=" + quote("site:ripple.com OR site:xrpl.org"), False)],
+    "BNB": [("Google News (restricted to bnbchain.org / binance.com announcements)",
+             "https://news.google.com/rss/search?q=" + quote("site:bnbchain.org OR site:binance.com/en/support/announcement"), False)],
+}
+
+ATOM_NS = "{http://www.w3.org/2005/Atom}"
 
 
 def _get_json(url: str, timeout: int = 8) -> dict:
@@ -238,6 +258,119 @@ def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None) -> Evidence:
     )
 
 
+def _get_bytes(url: str, timeout: int = 8) -> bytes:
+    request = Request(url, headers={"User-Agent": "agent-team-mvp/0.1"})
+    with urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def _parse_feed_entries(raw: bytes, limit: int = 5) -> list[dict]:
+    """Parse either RSS 2.0 (<item>) or Atom (<entry>) into a common shape.
+
+    Both are needed: Ethereum/Solana publish RSS while Bitcoin Optech publishes Atom.
+    """
+    root = ElementTree.fromstring(raw)
+    entries = [{
+        "title": (item.findtext("title") or "").strip(),
+        "url": (item.findtext("link") or "").strip(),
+        "published": (item.findtext("pubDate") or "").strip(),
+    } for item in root.findall(".//item")[:limit]]
+    if entries:
+        return entries
+    for entry in root.findall(f".//{ATOM_NS}entry")[:limit]:
+        link = entry.find(f"{ATOM_NS}link")
+        entries.append({
+            "title": (entry.findtext(f"{ATOM_NS}title") or "").strip(),
+            "url": (link.get("href") if link is not None else "") or "",
+            "published": (entry.findtext(f"{ATOM_NS}updated") or entry.findtext(f"{ATOM_NS}published") or "").strip(),
+        })
+    return entries
+
+
+def fetch_macro(coin: str = "ETH") -> Evidence:
+    """Market-wide macro backdrop: the Crypto Fear & Greed Index plus the latest Federal Reserve
+    monetary-policy press releases. Both are free and key-less.
+
+    This is deliberately *not* coin-specific -- it is the risk-appetite and rates backdrop that all
+    five supported assets share, which is exactly what a single-coin technical read cannot supply.
+    The Fed feed is best-effort: Fear & Greed is the required part, so a Fed outage degrades the
+    evidence rather than dropping the whole macro signal.
+    """
+    coin = coin.upper()
+    fng_url = "https://api.alternative.me/fng/?limit=14"
+    payload = _get_json(fng_url)
+    points = payload.get("data") or []
+    if not points:
+        raise ValueError("alternative.me returned no Fear & Greed data")
+
+    # alternative.me returns newest-first; flip to chronological so charts read left-to-right.
+    history = [{
+        "time": datetime.fromtimestamp(int(point["timestamp"]), tz=timezone.utc).strftime("%Y-%m-%d"),
+        "value": int(point["value"]),
+        "classification": point.get("value_classification", ""),
+    } for point in reversed(points)]
+    current = history[-1]
+    previous = history[0]
+    delta = current["value"] - previous["value"]
+    direction = "risk_appetite_improving" if delta > 5 else "risk_appetite_deteriorating" if delta < -5 else "risk_appetite_stable"
+
+    content = {
+        "fear_greed_value": current["value"],
+        "fear_greed_classification": current["classification"],
+        "fear_greed_history": history,
+        "fear_greed_change_14d": delta,
+        "risk_appetite_direction": direction,
+        "scope": "crypto market-wide (not coin-specific)",
+    }
+
+    fed_url = "https://www.federalreserve.gov/feeds/press_monetary.xml"
+    try:
+        releases = _parse_feed_entries(_get_bytes(fed_url), limit=5)
+        content["fed_releases"] = releases
+        fomc = next((entry for entry in releases if "FOMC" in entry["title"].upper()), None)
+        content["latest_fomc_release"] = fomc
+        content["fed_status"] = "available"
+    except Exception as error:
+        content["fed_releases"] = []
+        content["latest_fomc_release"] = None
+        content["fed_status"] = f"unavailable:{type(error).__name__}"
+
+    return Evidence(
+        f"EV-MACRO-{coin}-001", "Alternative.me Fear & Greed + Federal Reserve press releases", fng_url,
+        datetime.now(timezone.utc).isoformat(), "macro", coin, "14d", content, 0.80,
+        {"fear_greed_endpoint": fng_url, "fed_feed": fed_url, "points": len(history), "fed_status": content["fed_status"]},
+        f"Market-wide risk appetite and monetary-policy backdrop applied to {coin}"
+    )
+
+
+def fetch_official_announcements(coin: str = "ETH") -> Evidence:
+    """Fetch the coin's official project announcements (see OFFICIAL_FEEDS for the first-party
+    vs domain-restricted-syndication distinction, which is reflected in the reliability score)."""
+    coin = coin.upper()
+    feeds = OFFICIAL_FEEDS.get(coin)
+    if not feeds:
+        raise NotImplementedError(f"No official announcement feed configured for {coin}")
+    last_error: Exception = ValueError(f"No official feed produced entries for {coin}")
+    for source_name, feed_url, first_party in feeds:
+        try:
+            entries = _parse_feed_entries(_get_bytes(feed_url), limit=5)
+            if not entries:
+                raise ValueError(f"{source_name} returned no entries")
+            return Evidence(
+                f"EV-ANNOUNCE-{coin}-001", source_name, feed_url, datetime.now(timezone.utc).isoformat(),
+                "announcement", coin, "recent", {
+                    "items": entries,
+                    "first_party": first_party,
+                    "note": "第一方官方發布" if first_party else "官方網域限定的新聞聚合（非第一方 feed）",
+                }, 0.85 if first_party else 0.55,
+                {"feed_url": feed_url, "entry_count": len(entries), "first_party": first_party},
+                f"Official project announcements for {coin}"
+            )
+        except Exception as error:
+            last_error = error
+    raise last_error
+
+
 def fetch_onchain(coin: str = "ETH") -> Evidence:
     """Fetch a public chain-health observation for the requested asset."""
     coin = coin.upper()
@@ -405,48 +538,86 @@ def fetch_social(coin: str = "ETH") -> Evidence:
             return fetch_social_hackernews(coin)
 
 
-def collect_evidence(coin: str = "ETH", live: bool = False) -> tuple[list[Evidence], list[str]]:
-    """Collect live data when requested, otherwise use deterministic fallback."""
+# Explicit degraded-evidence fixtures, keyed by label: (id_prefix, source, url, time_range, extra_content).
+# These carry reliability 0.20 and a "do not treat as live evidence" claim so a failed fetch can never
+# be mistaken for a real observation. Where a label has an entry here it takes precedence over the
+# Day-1 mock fixture, which is presentation-grade and would otherwise overstate reliability.
+_FALLBACK_SPECS = {
+    "onchain": ("EV-ONCHAIN", "Offline chain fixture", "https://example.com/onchain", "current", {}),
+    "derivatives": ("EV-DERIV", "Offline funding-rate fixture", "https://example.com/derivatives", "current", {"bias": "unknown"}),
+    "whale": ("EV-WHALE", "Offline whale-wallet fixture", "https://example.com/whale", "current", {"wallets": []}),
+    "vegas_channel": ("EV-VEGAS", "Offline Vegas Channel fixture", "https://example.com/vegas", "4h trend / 1h execution", {"4h": None, "1h": None, "alignment": None}),
+    "long_short_ratio": ("EV-LSRATIO", "Offline long/short ratio fixture", "https://example.com/long_short_ratio", "current", {"history": [], "current": None, "bias": "unknown", "consistency_pct": None}),
+    "macro": ("EV-MACRO", "Offline macro fixture", "https://example.com/macro", "14d", {"fear_greed_value": None, "fear_greed_history": [], "risk_appetite_direction": "unknown", "fed_releases": []}),
+    "announcement": ("EV-ANNOUNCE", "Offline announcement fixture", "https://example.com/announcement", "recent", {"items": [], "first_party": False}),
+}
+
+_SOURCE_LOADERS = (
+    ("market", fetch_coingecko),
+    ("news", fetch_news_rss),
+    ("macro", fetch_macro),
+    ("announcement", fetch_official_announcements),
+    ("onchain", fetch_onchain),
+    ("social", fetch_social),
+    ("derivatives", fetch_funding_rate),
+    ("whale", fetch_whale_wallets),
+    ("vegas_channel", fetch_vegas_signal),
+    ("long_short_ratio", fetch_long_short_ratio),
+)
+
+
+def _fallback_evidence(label: str, coin: str, error: Exception) -> Evidence | None:
+    spec = _FALLBACK_SPECS.get(label)
+    if spec is None:
+        # market/news/social keep the Day-1 fixture's shape so the UI still renders a complete
+        # report offline, but the record is re-stamped: fixture reliability (0.80 for market) must
+        # never survive onto evidence that stands in for a failed live fetch.
+        mock = next((item for item in mock_evidence(coin) if item.data_type == label), None)
+        if mock is None:
+            return None
+        status = "unsupported" if isinstance(error, NotImplementedError) else "unavailable"
+        return replace(
+            mock,
+            evidence_id=f"{mock.evidence_id}-{coin}-FALLBACK",
+            fetched_at=datetime.now(timezone.utc).isoformat(),
+            content={**mock.content, "status": status, "reason": type(error).__name__},
+            reliability_score=0.20,
+            content_reference={"fallback": True, "error_type": type(error).__name__, "fixture": mock.source},
+            related_claim=f"{label} signal unavailable for {coin}; do not treat fallback as live evidence",
+        )
+    id_prefix, source, url, time_range, extra = spec
+    status = "unsupported" if isinstance(error, NotImplementedError) else "unavailable"
+    return Evidence(
+        f"{id_prefix}-{coin}-FALLBACK", source, url, datetime.now(timezone.utc).isoformat(),
+        label, coin, time_range, {"status": status, "reason": type(error).__name__, **extra}, 0.20,
+        {"fallback": True, "error_type": type(error).__name__},
+        f"{label} signal unavailable for {coin}; do not treat fallback as live evidence"
+    )
+
+
+def collect_evidence(coin: str = "ETH", live: bool = False, deadline: float | None = None) -> tuple[list[Evidence], list[str]]:
+    """Collect live data when requested, otherwise use deterministic fallback.
+
+    `deadline` is an absolute time.monotonic() value acting as a collection watchdog: it is checked
+    between sources, so the worst-case overshoot is one source timeout rather than the full remaining
+    source list. Sources skipped this way are logged as `<label>:skipped:deadline`, which is
+    deliberately distinct from `:fallback:` so a demo run can tell a slow network from a dead API.
+    """
     if not live:
         return mock_evidence(coin), ["mock_mode"]
     evidence, log = [], []
-    for label, loader in (("market", fetch_coingecko), ("news", fetch_news_rss), ("onchain", fetch_onchain), ("social", fetch_social), ("derivatives", fetch_funding_rate), ("whale", fetch_whale_wallets), ("vegas_channel", fetch_vegas_signal), ("long_short_ratio", fetch_long_short_ratio)):
+    for label, loader in _SOURCE_LOADERS:
+        if deadline is not None and time.monotonic() >= deadline:
+            skipped = _fallback_evidence(label, coin, TimeoutError("collection deadline exceeded"))
+            if skipped is not None:
+                evidence.append(skipped)
+                log.append(f"{label}:skipped:deadline")
+            continue
         try:
             evidence.append(loader(coin))
             log.append(f"{label}:success")
         except Exception as error:
-            fallback = next((item for item in mock_evidence(coin) if item.data_type == label), None)
-            if fallback is None and label == "onchain":
-                fallback = Evidence(
-                    f"EV-ONCHAIN-{coin}-FALLBACK", "Offline chain fixture", "https://example.com/onchain", datetime.now(timezone.utc).isoformat(),
-                    "onchain", coin, "current", {"status": "unavailable", "reason": type(error).__name__}, 0.20,
-                    {"fallback": True, "error_type": type(error).__name__}, f"On-chain signal unavailable for {coin}; do not treat fallback as live evidence"
-                )
-            if fallback is None and label == "derivatives":
-                fallback = Evidence(
-                    f"EV-DERIV-{coin}-FALLBACK", "Offline funding-rate fixture", "https://example.com/derivatives", datetime.now(timezone.utc).isoformat(),
-                    "derivatives", coin, "current", {"status": "unavailable", "reason": type(error).__name__, "bias": "unknown"}, 0.20,
-                    {"fallback": True, "error_type": type(error).__name__}, f"Funding rate unavailable for {coin}; do not treat fallback as live evidence"
-                )
-            if fallback is None and label == "whale":
-                status = "unsupported" if isinstance(error, NotImplementedError) else "unavailable"
-                fallback = Evidence(
-                    f"EV-WHALE-{coin}-FALLBACK", "Offline whale-wallet fixture", "https://example.com/whale", datetime.now(timezone.utc).isoformat(),
-                    "whale", coin, "current", {"wallets": [], "status": status, "reason": type(error).__name__}, 0.20,
-                    {"fallback": True, "error_type": type(error).__name__}, f"Whale wallet data unavailable for {coin}; do not treat fallback as live evidence"
-                )
-            if fallback is None and label == "vegas_channel":
-                fallback = Evidence(
-                    f"EV-VEGAS-{coin}-FALLBACK", "Offline Vegas Channel fixture", "https://example.com/vegas", datetime.now(timezone.utc).isoformat(),
-                    "vegas_channel", coin, "4h trend / 1h execution", {"status": "unavailable", "reason": type(error).__name__, "4h": None, "1h": None, "alignment": None}, 0.20,
-                    {"fallback": True, "error_type": type(error).__name__}, f"Vegas Channel signal unavailable for {coin}; do not treat fallback as live evidence"
-                )
-            if fallback is None and label == "long_short_ratio":
-                fallback = Evidence(
-                    f"EV-LSRATIO-{coin}-FALLBACK", "Offline long/short ratio fixture", "https://example.com/long_short_ratio", datetime.now(timezone.utc).isoformat(),
-                    "long_short_ratio", coin, "current", {"status": "unavailable", "reason": type(error).__name__, "history": [], "current": None, "bias": "unknown", "consistency_pct": None}, 0.20,
-                    {"fallback": True, "error_type": type(error).__name__}, f"Long/short ratio unavailable for {coin}; do not treat fallback as live evidence"
-                )
+            fallback = _fallback_evidence(label, coin, error)
             if fallback is None:
                 raise
             evidence.append(fallback)

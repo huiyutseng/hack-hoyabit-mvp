@@ -7,15 +7,156 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from .comparison import build_profile, compare_profiles, comparison_markdown
 from .day2_sources import collect_evidence
 from .validation import validate_evidence
-from .errors import validate_request
+from .errors import AgentInputError, validate_request
 from .llm import analyze_with_llm, llm_runtime_info
 from .ohlcv import load_ohlcv
 
 
 _TREND_LABELS = {"bullish_aligned": "多頭排列", "bearish_aligned": "空頭排列", "mixed": "訊號不一"}
 _SIGNAL_LABELS = {"bull_entry": "多頭進場", "bear_entry": "空頭進場", "take_profit_bull": "多頭停利", "take_profit_bear": "空頭停利"}
+
+# Total wall-clock budget for one analysis. The competition allows 15 minutes; this sits far below
+# that so a slow venue network degrades to offline reasoning instead of running out the clock and
+# scoring zero. Collection gets the larger share, and whatever is left (bounded by
+# _LLM_MIN_SECONDS) is offered to the LLM -- if less than that remains, the LLM call is skipped
+# outright rather than started and abandoned mid-flight.
+DEFAULT_TIME_BUDGET_SECONDS = 300.0
+_COLLECTION_BUDGET_RATIO = 0.7
+_LLM_MIN_SECONDS = 20.0
+
+
+def _signal_inventory(result: dict, evidence: list) -> list[dict]:
+    """Turn the raw evidence into directional signals with an explicit side and weight.
+
+    This is what lets the offline path argue rather than recite: the same inventory drives the
+    judgment, the inferences and -- by taking whichever side loses -- the counter-evidence, so the
+    bear case is always built from signals actually present in this run.
+    """
+    signals: list[dict] = []
+
+    def add(side: str, text: str, evidence_id: str | None, weight: float = 1.0):
+        signals.append({"side": side, "text": text, "evidence_id": evidence_id or "N/A", "weight": weight})
+
+    def find(data_type: str):
+        return next((item for item in evidence if item.data_type == data_type), None)
+
+    market = find("market")
+    if market:
+        return_pct = market.content.get("return_pct")
+        if isinstance(return_pct, (int, float)):
+            if return_pct > 2:
+                add("bull", f"期間報酬 +{return_pct}%，價格動能為正", market.evidence_id, 1.0)
+            elif return_pct < -2:
+                add("bear", f"期間報酬 {return_pct}%，價格動能為負", market.evidence_id, 1.0)
+            else:
+                add("neutral", f"期間報酬 {return_pct}%，價格接近持平", market.evidence_id, 0.5)
+
+    vegas = find("vegas_channel")
+    if vegas:
+        tf_4h, tf_1h = vegas.content.get("4h"), vegas.content.get("1h")
+        alignment = vegas.content.get("alignment")
+        if tf_4h and tf_4h.get("trend") == "bullish_aligned":
+            add("bull", "4H Vegas 通道為多頭排列，中期趨勢向上", vegas.evidence_id, 1.2)
+        elif tf_4h and tf_4h.get("trend") == "bearish_aligned":
+            add("bear", "4H Vegas 通道為空頭排列，中期趨勢向下", vegas.evidence_id, 1.2)
+        if alignment and not alignment.get("passed"):
+            add("neutral", "4H 與 1H 方向不一致，趨勢訊號本身互相矛盾", vegas.evidence_id, 1.0)
+        rsi = tf_1h.get("rsi") if tf_1h else None
+        if isinstance(rsi, (int, float)):
+            if rsi > 80:
+                add("bear", f"1H RSI(6) 為 {rsi}，處於過熱區，追高的回檔風險升高", vegas.evidence_id, 1.0)
+            elif rsi < 20:
+                add("bull", f"1H RSI(6) 為 {rsi}，處於超賣區，具備技術性反彈條件", vegas.evidence_id, 1.0)
+        if tf_1h and tf_1h.get("volume_spike"):
+            add("neutral", "1H 出現兩倍以上爆量，代表當前價格動作有量能背書但也常見於情緒高點", vegas.evidence_id, 0.8)
+
+    derivatives = find("derivatives")
+    if derivatives:
+        bias, rate = derivatives.content.get("bias"), derivatives.content.get("funding_rate_pct")
+        if bias == "long_crowded":
+            add("bear", f"資金費率 {rate}%，多方付費過熱；擁擠的多單是逼空反轉的燃料", derivatives.evidence_id, 1.1)
+        elif bias == "short_crowded":
+            add("bull", f"資金費率 {rate}%，空方付費過熱；擁擠的空單容易造成軋空", derivatives.evidence_id, 1.1)
+        elif bias == "balanced":
+            add("neutral", f"資金費率 {rate}%，多空成本接近平衡，衍生品未顯示明顯偏斜", derivatives.evidence_id, 0.5)
+
+    lsratio = find("long_short_ratio")
+    if lsratio:
+        current, consistency = lsratio.content.get("current"), lsratio.content.get("consistency_pct")
+        bias = lsratio.content.get("bias")
+        if current and bias == "long_dominant":
+            add("bear", f"大戶持倉 {current.get('long_pct')}% 偏多（近期一致性 {consistency}%），持倉過度集中於單邊時反向風險上升", lsratio.evidence_id, 0.9)
+        elif current and bias == "short_dominant":
+            add("bull", f"大戶持倉 {current.get('short_pct')}% 偏空（近期一致性 {consistency}%），空方集中時的回補動能較強", lsratio.evidence_id, 0.9)
+
+    social = find("social")
+    if social:
+        sentiment = social.content.get("sentiment")
+        positive, negative = social.content.get("positive_terms"), social.content.get("negative_terms")
+        if sentiment == "positive":
+            add("bull", f"社群討論偏正向（正向詞 {positive} / 負向詞 {negative}），但社群為低可靠度來源", social.evidence_id, 0.4)
+        elif sentiment == "negative":
+            add("bear", f"社群討論偏負向（正向詞 {positive} / 負向詞 {negative}），但社群為低可靠度來源", social.evidence_id, 0.4)
+
+    macro = find("macro")
+    if macro:
+        value = macro.content.get("fear_greed_value")
+        direction = macro.content.get("risk_appetite_direction")
+        if isinstance(value, (int, float)):
+            if value <= 25:
+                add("bull", f"全市場恐懼貪婪指數 {value}（極度恐懼），為典型的反向布局區間，但同時代表整體風險偏好低落", macro.evidence_id, 0.9)
+            elif value >= 75:
+                add("bear", f"全市場恐懼貪婪指數 {value}（極度貪婪），市場情緒過熱，追價的風險報酬比惡化", macro.evidence_id, 0.9)
+            else:
+                add("neutral", f"全市場恐懼貪婪指數 {value}，情緒位於中性區間", macro.evidence_id, 0.5)
+        if direction == "risk_appetite_deteriorating":
+            add("bear", "近兩週市場風險偏好轉弱，個別幣種的多頭訊號需要更強的證據支撐", macro.evidence_id, 0.8)
+        elif direction == "risk_appetite_improving":
+            add("bull", "近兩週市場風險偏好回升，對風險資產形成順風", macro.evidence_id, 0.8)
+
+    announcement = find("announcement")
+    if announcement:
+        items = announcement.content.get("items") or []
+        if items:
+            add("neutral", f"官方管道近期有 {len(items)} 則發布，最新為『{items[0].get('title', '')[:60]}』，屬事件面背景而非方向性訊號", announcement.evidence_id, 0.4)
+
+    return signals
+
+
+def _dynamic_risk_factors(result: dict, evidence: list, signals: list[dict]) -> list[str]:
+    """Risks grounded in this run's actual data gaps and conflicts, not a fixed disclaimer list."""
+    risks = []
+    degraded = [entry for entry in result.get("collection_log", []) if "fallback" in entry or "skipped" in entry]
+    for entry in degraded:
+        label = entry.split(":")[0]
+        cause = "逾時跳過" if "skipped" in entry else entry.split(":")[-1]
+        risks.append(f"{label} 來源本次未取得即時資料（{cause}），該面向的結論僅為部分覆蓋。")
+
+    bull = sum(item["weight"] for item in signals if item["side"] == "bull")
+    bear = sum(item["weight"] for item in signals if item["side"] == "bear")
+    if bull and bear and 0.6 <= bull / bear <= 1.67:
+        risks.append(f"多空訊號強度接近（多方 {bull:.1f} / 空方 {bear:.1f}），方向判斷的解析度不足，不宜據此做單邊推論。")
+
+    vegas = next((item for item in evidence if item.data_type == "vegas_channel"), None)
+    alignment = vegas.content.get("alignment") if vegas else None
+    if alignment and not alignment.get("passed"):
+        risks.append("4H 與 1H 時區方向不一致，策略層面屬於不進場條件，任何方向性結論的可信度都應下修。")
+
+    lsratio = next((item for item in evidence if item.data_type == "long_short_ratio"), None)
+    consistency = lsratio.content.get("consistency_pct") if lsratio else None
+    if isinstance(consistency, (int, float)) and consistency < 60:
+        risks.append(f"大戶持倉方向在近期僅 {consistency}% 的時間維持一致，該訊號本身並不穩定。")
+
+    macro = next((item for item in evidence if item.data_type == "macro"), None)
+    if macro and (macro.content.get("fed_status") or "").startswith("unavailable"):
+        risks.append("聯準會政策發布來源本次不可用，總體面僅涵蓋市場情緒指標，缺少利率政策事件。")
+
+    risks.append("本 MVP 僅建立訊號的同時性關聯，不足以建立因果關係。")
+    risks.append("社群與新聞來源的可靠度低於市場與鏈上資料，權重已相應調低。")
+    return risks
 
 
 def _offline_reasoning(result: dict, evidence: list, reason: str = "LLM disabled") -> dict:
@@ -88,27 +229,110 @@ def _offline_reasoning(result: dict, evidence: list, reason: str = "LLM disabled
                 )
             else:
                 facts.append(f"{item.evidence_id}: 大戶多空比資料暫時無法取得。")
+        elif item.data_type == "macro":
+            value = item.content.get("fear_greed_value")
+            if value is None:
+                facts.append(f"{item.evidence_id}: 總體情緒資料暫時無法取得。")
+            else:
+                fomc = item.content.get("latest_fomc_release") or {}
+                fed_text = f"，聯準會最新貨幣政策發布為『{fomc.get('title')}』" if fomc.get("title") else "，聯準會政策發布本次不可用"
+                facts.append(
+                    f"{item.evidence_id}: 全市場恐懼貪婪指數 {value}（{item.content.get('fear_greed_classification')}），"
+                    f"14 天變化 {item.content.get('fear_greed_change_14d'):+d}{fed_text}。"
+                )
+        elif item.data_type == "announcement":
+            items = item.content.get("items") or []
+            if items:
+                channel = "第一方官方 feed" if item.content.get("first_party") else "官方網域限定的新聞聚合"
+                titles = "；".join(f"『{entry.get('title', '')[:50]}』" for entry in items[:2])
+                facts.append(f"{item.evidence_id}: 官方公告（{channel}）近期 {len(items)} 則，包含 {titles}。")
+            else:
+                facts.append(f"{item.evidence_id}: 官方公告來源暫時無法取得。")
         else:
             facts.append(f"{item.evidence_id}: 已取得 {item.data_type} 觀測值。")
-    source_failures = sum("fallback" in entry for entry in result.get("collection_log", []))
-    confidence = max(0.25, 0.62 - source_failures * 0.08)
-    judgment = f"{result['coin']} 技術面（Vegas 通道 + RSI + 成交量爆量）{direction}；{rsi_context}，{volume_note}，仍需以新聞、鏈上及社群訊號交叉驗證。"
+
+    signals = _signal_inventory(result, evidence)
+    bull_weight = sum(item["weight"] for item in signals if item["side"] == "bull")
+    bear_weight = sum(item["weight"] for item in signals if item["side"] == "bear")
+    directional = bull_weight + bear_weight
+    if directional == 0:
+        net_side, net_text = "neutral", "多空訊號皆不明確"
+    elif bull_weight > bear_weight:
+        net_side, net_text = "bull", f"整體訊號偏多（多方權重 {bull_weight:.1f} / 空方 {bear_weight:.1f}）"
+    elif bear_weight > bull_weight:
+        net_side, net_text = "bear", f"整體訊號偏空（空方權重 {bear_weight:.1f} / 多方 {bull_weight:.1f}）"
+    else:
+        net_side, net_text = "neutral", f"多空權重相等（各 {bull_weight:.1f}）"
+
+    supporting = [item for item in signals if item["side"] == net_side and net_side != "neutral"]
+    opposing_side = "bear" if net_side == "bull" else "bull" if net_side == "bear" else None
+    opposing = [item for item in signals if opposing_side and item["side"] == opposing_side]
+    unresolved = [item for item in signals if item["side"] == "neutral"]
+
+    source_failures = sum(("fallback" in entry or "skipped" in entry) for entry in result.get("collection_log", []))
+    agreement = (max(bull_weight, bear_weight) / directional) if directional else 0.0
+    confidence = min(0.85, max(0.20, 0.30 + 0.35 * agreement - 0.06 * source_failures))
+
+    judgment = (
+        f"{result['coin']} {net_text}；技術面{direction}，{rsi_context}，{volume_note}。"
+        f"支持該方向的獨立訊號 {len(supporting)} 項，反向訊號 {len(opposing)} 項。"
+    )
+
+    inferences = [f"{item['text']}，故此項支持{'偏多' if item['side'] == 'bull' else '偏空'}判讀（{item['evidence_id']}）。" for item in supporting[:4]]
+    for item in unresolved[:2]:
+        inferences.append(f"{item['text']}（{item['evidence_id']}），此項不提供方向性資訊，僅調整信心水準。")
+    if not inferences:
+        inferences.append("本次未取得足以形成方向性判讀的有效訊號，因此不提出方向推論。")
+    if opposing:
+        inferences.append(
+            f"由於同時存在 {len(opposing)} 項反向訊號，上述方向僅為權重加總後的淨結果，"
+            f"而非一致性結論；信心分數已因此下修至 {round(confidence, 2)}。"
+        )
+
+    counter_evidence = [f"反方訊號｜{item['text']}（{item['evidence_id']}）" for item in opposing]
+    counter_evidence += [f"未定訊號｜{item['text']}（{item['evidence_id']}）" for item in unresolved[:3]]
+    if not opposing and net_side != "neutral":
+        counter_evidence.append(
+            f"本次未偵測到明確的反向訊號，但訊號一致並不等於因果成立；"
+            f"目前 {len(supporting)} 項支持訊號中，社群與新聞類來源的可靠度低於市場與衍生品資料，存在同源偏誤的可能。"
+        )
+    for entry in result.get("collection_log", []):
+        if "fallback" in entry or "skipped" in entry:
+            counter_evidence.append(f"資料品質｜{entry.split(':')[0]} 來源未取得即時資料（{entry}），該面向缺乏反證能力。")
+    counter_evidence.append(f"推理模式｜{reason}，本結論由規則式訊號加總產生，未經 LLM 語意推理交叉檢驗。")
+
+    observation_points = []
+    if opposing:
+        observation_points.append(f"優先追蹤反向訊號是否強化：{opposing[0]['text']}（{opposing[0]['evidence_id']}）。")
+    if net_side != "neutral":
+        observation_points.append(f"確認下一個 24 小時價格與成交量是否延續{'偏多' if net_side == 'bull' else '偏空'}方向，否則視為假突破。")
+    macro_item = next((item for item in evidence if item.data_type == "macro"), None)
+    if macro_item and macro_item.content.get("fear_greed_value") is not None:
+        observation_points.append(f"追蹤全市場恐懼貪婪指數是否脫離目前的 {macro_item.content.get('fear_greed_value')} 區間，總體風險偏好轉向會同步改變個別幣種的訊號解讀。")
+    observation_points.append("追蹤官方公告與鏈上活躍度是否與價格方向同步，若背離則優先相信鏈上與官方事件。")
+
     return {
         "market_judgment": judgment,
         "confidence": round(confidence, 2),
         "facts": facts,
-        "inferences": [f"技術面為{direction}，但單一技術訊號不能建立因果關係。", f"{rsi_context}，{volume_note}；應與新聞、鏈上與社群方向共同判讀。"],
+        "inferences": inferences,
         "conclusion": judgment,
-        "counter_evidence": ["公開社群資料可靠度低於市場與鏈上資料。", reason],
-        "observation_points": ["追蹤下一個 24 小時的價格與成交量是否延續。", "追蹤官方公告、鏈上活躍度與社群情緒是否同向。"],
+        "counter_evidence": counter_evidence,
+        "observation_points": observation_points,
         "cited_evidence_ids": result["evidence_ids"],
+        "signal_inventory": signals,
     }
 
 
-def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm: bool = False, ohlcv_path: Path | None = None) -> dict:
+def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm: bool = False,
+        ohlcv_path: Path | None = None, time_budget_seconds: float = DEFAULT_TIME_BUDGET_SECONDS,
+        deadline: float | None = None) -> dict:
     coin, question = validate_request(coin, question)
     started = time.perf_counter()
-    evidence, collection_log = collect_evidence(coin, live=live)
+    if deadline is None:
+        deadline = time.monotonic() + time_budget_seconds
+    collection_deadline = min(deadline, time.monotonic() + time_budget_seconds * _COLLECTION_BUDGET_RATIO)
+    evidence, collection_log = collect_evidence(coin, live=live, deadline=collection_deadline if live else None)
     market = next((item for item in evidence if item.data_type == "market"), None)
     if ohlcv_path:
         rows = load_ohlcv(ohlcv_path, coin, days=15)
@@ -126,14 +350,23 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
         "summary": f"{coin.upper()} has a positive market signal; news, on-chain and social evidence require further validation.",
         "signals": {item.data_type: item.content.get("sentiment", "available") for item in evidence},
         "indicators": market.content if market is not None else {},
-        "risk_factors": ["Data freshness varies by source", "This MVP does not establish causality", "Social data has lower reliability than market data"],
+        "risk_factors": [],
         "evidence_ids": [item.evidence_id for item in evidence],
         "disclaimer": "For research demonstration only; not investment advice.",
         "collection_log": collection_log,
     }
+    result["risk_factors"] = _dynamic_risk_factors(result, evidence, _signal_inventory(result, evidence))
     llm_status = "offline_fallback"
     llm_info = llm_runtime_info()
-    if use_llm:
+    llm_seconds_remaining = round(deadline - time.monotonic(), 1)
+    if use_llm and llm_seconds_remaining < _LLM_MIN_SECONDS:
+        # Skip rather than start: a call begun with 3 seconds left burns the budget and still fails.
+        llm_status = "fallback:TimeBudgetExceeded"
+        result["reasoning"] = _offline_reasoning(
+            result, evidence,
+            f"時間預算僅剩 {llm_seconds_remaining} 秒（低於 LLM 最低需求 {_LLM_MIN_SECONDS} 秒），watchdog 強制切換至離線推理",
+        )
+    elif use_llm:
         try:
             llm_result = analyze_with_llm(coin, question, [asdict(item) for item in evidence])
             unknown = set(llm_result.get("cited_evidence_ids", [])) - set(result["evidence_ids"])
@@ -152,12 +385,75 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
     output_dir.mkdir(parents=True, exist_ok=True)
     sources = "\n".join(f"- {item.evidence_id}: [{item.source}]({item.source_url}) (reliability: {item.reliability_score})" for item in evidence)
     reasoning = result["reasoning"]
-    display_indicators = {key: value for key, value in result["indicators"].items() if key not in ("prices", "volumes") and value is not None}
+    # Series belong in the charts, not the prose report: dumping the raw `dates`/`prices` arrays
+    # here buried the readable indicators under hundreds of lines.
+    display_indicators = {key: value for key, value in result["indicators"].items() if key not in ("prices", "volumes", "dates") and value is not None}
     indicator_lines = "\n".join(
         f"- {key}: " + ", ".join(f"{sub_key}={sub_value}" for sub_key, sub_value in value.items()) if isinstance(value, dict) else f"- {key}: {value}"
         for key, value in display_indicators.items()
     )
     (output_dir / "report.md").write_text(f"# {result['coin']} Market Research\n\n## Question\n{question}\n\n## Market Judgment\n{reasoning['market_judgment']}\n\n## Facts\n" + "\n".join(f"- {x}" for x in reasoning["facts"]) + "\n\n## Inferences\n" + "\n".join(f"- {x}" for x in reasoning["inferences"]) + f"\n\n## Conclusion\n{reasoning['conclusion']}\n\n## Confidence\n{reasoning['confidence']}\n\n## Indicators\n" + indicator_lines + "\n\n## Counter Evidence\n" + "\n".join(f"- {x}" for x in reasoning["counter_evidence"]) + "\n\n## Evidence Sources\n" + sources + "\n\n## Next Observations\n" + "\n".join(f"- {x}" for x in reasoning["observation_points"]) + "\n\n## Risks and Limitations\n" + "\n".join(f"- {x}" for x in result["risk_factors"]) + "\n\n_This is research support, not investment advice._\n", encoding="utf-8")
     (output_dir / "evidence.json").write_text(json.dumps([asdict(item) for item in evidence], indent=2), encoding="utf-8")
-    (output_dir / "execution_log.json").write_text(json.dumps({"status": "success", "collection": collection_log, "steps": [{"name": "parse_input", "status": "success"}, {"name": "collect_evidence", "status": "success", "details": collection_log}, {"name": "calculate_indicators", "status": "success"}, {"name": "validate_evidence", "status": "success", "error_count": 0}, {"name": "llm_reasoning", "status": llm_status, **llm_info}, {"name": "generate_report", "status": "success"}], "duration_ms": round((time.perf_counter() - started) * 1000, 2)}, indent=2), encoding="utf-8")
+    skipped = [entry for entry in collection_log if "skipped" in entry]
+    (output_dir / "execution_log.json").write_text(json.dumps({
+        "status": "success",
+        "collection": collection_log,
+        "time_budget": {
+            "budget_seconds": time_budget_seconds,
+            "llm_seconds_remaining_at_decision": llm_seconds_remaining,
+            "sources_skipped_by_watchdog": skipped,
+        },
+        "steps": [
+            {"name": "parse_input", "status": "success"},
+            {"name": "collect_evidence", "status": "degraded" if skipped else "success", "details": collection_log},
+            {"name": "calculate_indicators", "status": "success"},
+            {"name": "validate_evidence", "status": "success", "error_count": 0},
+            {"name": "llm_reasoning", "status": llm_status, **llm_info},
+            {"name": "generate_report", "status": "success"},
+        ],
+        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+    }, indent=2), encoding="utf-8")
     return result
+
+
+def run_comparison(coin_a: str, coin_b: str, question: str, output_dir: Path, live: bool = False,
+                   use_llm: bool = False, time_budget_seconds: float = DEFAULT_TIME_BUDGET_SECONDS) -> dict:
+    """Run two single-coin analyses and render a side-by-side comparison.
+
+    Both legs share one wall-clock deadline rather than getting a full budget each, so the pair
+    still finishes inside the same envelope as a single analysis. Each leg keeps its own complete
+    output directory, so the per-coin report and evidence stay independently auditable.
+    """
+    coin_a, question = validate_request(coin_a, question)
+    coin_b, _ = validate_request(coin_b, question)
+    if coin_a == coin_b:
+        raise AgentInputError("比較分析需要兩個不同的幣種")
+
+    started = time.perf_counter()
+    deadline = time.monotonic() + time_budget_seconds
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    results, profiles = {}, {}
+    for coin in (coin_a, coin_b):
+        leg_dir = output_dir / coin
+        results[coin] = run(coin, question, leg_dir, live=live, use_llm=use_llm,
+                            time_budget_seconds=time_budget_seconds, deadline=deadline)
+        evidence = json.loads((leg_dir / "evidence.json").read_text(encoding="utf-8"))
+        profiles[coin] = build_profile(coin, evidence)
+
+    comparison = compare_profiles(profiles[coin_a], profiles[coin_b])
+    markdown = comparison_markdown(comparison, profiles[coin_a], profiles[coin_b])
+    (output_dir / "comparison.md").write_text(
+        f"# {coin_a} vs {coin_b} 比較研究\n\n## Question\n{question}\n\n{markdown}\n"
+        f"## 個別幣種完整報告\n- {coin_a}: `{coin_a}/report.md`\n- {coin_b}: `{coin_b}/report.md`\n\n"
+        "_This is research support, not investment advice._\n",
+        encoding="utf-8",
+    )
+    payload = {
+        "mode": "comparison", "coins": [coin_a, coin_b], "question": question,
+        "results": results, "profiles": profiles, "comparison": comparison,
+        "markdown": markdown,
+        "duration_ms": round((time.perf_counter() - started) * 1000, 2),
+    }
+    (output_dir / "comparison.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
