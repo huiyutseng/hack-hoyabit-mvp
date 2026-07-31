@@ -240,6 +240,56 @@ def fetch_long_short_ratio(coin: str = "ETH", period: str = "1h", limit: int = 2
     )
 
 
+# DefiLlama addresses chains by their own slug rather than by ticker.
+DEFILLAMA_CHAINS = {"BTC": "Bitcoin", "ETH": "Ethereum", "BNB": "BSC", "SOL": "Solana", "XRP": "XRPL"}
+
+
+def fetch_defillama_tvl(coin: str = "ETH", days: int = 90) -> Evidence:
+    """Total value locked on the coin's own chain, from DefiLlama's free no-key API.
+
+    TVL is the closest free proxy for on-chain economic activity that is comparable across chains:
+    unlike price it is not a market expectation, so a price move that TVL does not confirm is a
+    genuine divergence worth flagging. The daily history also gives the report a fundamentals
+    series to chart next to price.
+    """
+    coin = coin.upper()
+    chain = DEFILLAMA_CHAINS.get(coin)
+    if chain is None:
+        raise NotImplementedError(f"DefiLlama chain mapping not available for {coin}")
+    url = f"https://api.llama.fi/v2/historicalChainTvl/{quote(chain)}"
+    rows = _get_json(url)
+    if not isinstance(rows, list) or len(rows) < 2:
+        raise ValueError(f"DefiLlama returned no TVL history for {chain}")
+
+    history = [{
+        "time": datetime.fromtimestamp(int(row["date"]), tz=timezone.utc).date().isoformat(),
+        "tvl_usd": round(float(row["tvl"]), 2),
+    } for row in rows if row.get("tvl") is not None][-days:]
+    if len(history) < 2:
+        raise ValueError(f"DefiLlama TVL history for {chain} is too short to trend")
+
+    current, earliest = history[-1]["tvl_usd"], history[0]["tvl_usd"]
+    change_pct = round((current - earliest) / earliest * 100, 2) if earliest else None
+    # 30-day slope is what separates "high TVL" from "TVL currently growing"; both matter and they
+    # frequently disagree, so the report carries the shorter window as well as the full one.
+    month = history[-31:] if len(history) >= 31 else history
+    change_30d_pct = round((current - month[0]["tvl_usd"]) / month[0]["tvl_usd"] * 100, 2) if month[0]["tvl_usd"] else None
+    direction = (
+        "expanding" if change_30d_pct is not None and change_30d_pct > 3
+        else "contracting" if change_30d_pct is not None and change_30d_pct < -3
+        else "flat" if change_30d_pct is not None else "unknown"
+    )
+
+    return Evidence(
+        f"EV-TVL-{coin}-001", f"DefiLlama chain TVL ({chain})", url, datetime.now(timezone.utc).isoformat(),
+        "tvl", coin, f"last {len(history)}d", {
+            "chain": chain, "history": history, "tvl_usd": current,
+            "change_pct": change_pct, "change_30d_pct": change_30d_pct, "direction": direction,
+        }, 0.75,
+        {"endpoint": url, "points": len(history)}, f"{coin} chain TVL level and trend as an on-chain fundamentals signal"
+    )
+
+
 def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None) -> Evidence:
     """Fetch a small RSS sample using only Python standard library."""
     feed_url = feed_url or f"https://news.google.com/rss/search?q={quote(coin)}%20crypto"
@@ -550,6 +600,7 @@ _FALLBACK_SPECS = {
     "long_short_ratio": ("EV-LSRATIO", "Offline long/short ratio fixture", "https://example.com/long_short_ratio", "current", {"history": [], "current": None, "bias": "unknown", "consistency_pct": None}),
     "macro": ("EV-MACRO", "Offline macro fixture", "https://example.com/macro", "14d", {"fear_greed_value": None, "fear_greed_history": [], "risk_appetite_direction": "unknown", "fed_releases": []}),
     "announcement": ("EV-ANNOUNCE", "Offline announcement fixture", "https://example.com/announcement", "recent", {"items": [], "first_party": False}),
+    "tvl": ("EV-TVL", "Offline chain TVL fixture", "https://example.com/tvl", "90d", {"history": [], "tvl_usd": None, "change_pct": None, "change_30d_pct": None, "direction": "unknown"}),
 }
 
 _SOURCE_LOADERS = (
@@ -563,6 +614,7 @@ _SOURCE_LOADERS = (
     ("whale", fetch_whale_wallets),
     ("vegas_channel", fetch_vegas_signal),
     ("long_short_ratio", fetch_long_short_ratio),
+    ("tvl", fetch_defillama_tvl),
 )
 
 

@@ -12,7 +12,7 @@ from .day2_sources import collect_evidence
 from .validation import validate_evidence
 from .errors import AgentInputError, validate_request
 from .llm import analyze_with_llm, llm_runtime_info
-from .ohlcv import load_ohlcv
+from .ohlcv import downsample, load_ohlcv, price_windows
 
 
 _TREND_LABELS = {"bullish_aligned": "多頭排列", "bearish_aligned": "空頭排列", "mixed": "訊號不一"}
@@ -123,7 +123,67 @@ def _signal_inventory(result: dict, evidence: list) -> list[dict]:
         if items:
             add("neutral", f"官方管道近期有 {len(items)} 則發布，最新為『{items[0].get('title', '')[:60]}』，屬事件面背景而非方向性訊號", announcement.evidence_id, 0.4)
 
+    tvl = find("tvl")
+    if tvl:
+        change_30d = tvl.content.get("change_30d_pct")
+        direction = tvl.content.get("direction")
+        chain = tvl.content.get("chain")
+        if isinstance(change_30d, (int, float)):
+            # TVL is a slow fundamentals series, so it earns less weight than price or positioning:
+            # it corroborates or contradicts a move rather than timing one.
+            if direction == "expanding":
+                add("bull", f"{chain} 鏈上鎖倉量近 30 天成長 {change_30d}%，資金實際流入鏈上而非僅有價格波動", tvl.evidence_id, 0.7)
+            elif direction == "contracting":
+                add("bear", f"{chain} 鏈上鎖倉量近 30 天萎縮 {change_30d}%，鏈上資金外流，基本面未支撐價格", tvl.evidence_id, 0.7)
+            else:
+                add("neutral", f"{chain} 鏈上鎖倉量近 30 天變動 {change_30d}%，基本面大致持平", tvl.evidence_id, 0.4)
+
     return signals
+
+
+# A directional call is only meaningful once enough independent weight is on the table, and only
+# when one side clears the other by a real margin -- otherwise the honest answer is "neutral".
+_STANCE_MIN_WEIGHT = 1.5
+_STANCE_MARGIN = 0.25
+_STANCE_LABELS = {
+    "bullish": ("偏多", "Bullish"), "neutral": ("中性", "Neutral"), "bearish": ("偏空", "Bearish"),
+}
+
+
+def _market_stance(signals: list[dict]) -> dict:
+    """Reduce the weighted signal inventory to one discrete Bullish / Neutral / Bearish call.
+
+    Deterministic on purpose: the stance is derived from the same inventory that produces the
+    inferences and counter-evidence, so it is reproducible, testable, identical on the offline
+    path, and every label can be traced back to the evidence IDs that drove it -- none of which
+    would hold if the stance were another free-text field asked of the model.
+    """
+    bull = round(sum(item["weight"] for item in signals if item["side"] == "bull"), 2)
+    bear = round(sum(item["weight"] for item in signals if item["side"] == "bear"), 2)
+    directional = bull + bear
+    margin = ((bull - bear) / directional) if directional else 0.0
+
+    if directional < _STANCE_MIN_WEIGHT:
+        stance, basis = "neutral", f"方向性訊號權重僅 {directional:.1f}（門檻 {_STANCE_MIN_WEIGHT}），不足以形成方向判讀"
+    elif margin >= _STANCE_MARGIN:
+        stance, basis = "bullish", f"多方權重 {bull:.1f} 領先空方 {bear:.1f}，淨優勢 {margin * 100:.0f}%"
+    elif margin <= -_STANCE_MARGIN:
+        stance, basis = "bearish", f"空方權重 {bear:.1f} 領先多方 {bull:.1f}，淨優勢 {-margin * 100:.0f}%"
+    else:
+        stance, basis = "neutral", f"多方 {bull:.1f} / 空方 {bear:.1f}，淨優勢僅 {abs(margin) * 100:.0f}%（門檻 {_STANCE_MARGIN * 100:.0f}%），方向不明確"
+
+    winning = "bull" if stance == "bullish" else "bear" if stance == "bearish" else None
+    drivers = [
+        {"text": item["text"], "evidence_id": item["evidence_id"], "weight": item["weight"]}
+        for item in sorted(signals, key=lambda entry: -entry["weight"])
+        if winning and item["side"] == winning
+    ][:3]
+    label_zh, label_en = _STANCE_LABELS[stance]
+    return {
+        "stance": stance, "label": label_zh, "label_en": label_en,
+        "bull_weight": bull, "bear_weight": bear, "net_margin_pct": round(margin * 100, 1),
+        "signal_count": len(signals), "basis": basis, "drivers": drivers,
+    }
 
 
 def _dynamic_risk_factors(result: dict, evidence: list, signals: list[dict]) -> list[str]:
@@ -324,9 +384,35 @@ def _offline_reasoning(result: dict, evidence: list, reason: str = "LLM disabled
     }
 
 
+def _price_history_evidence(coin: str, history_path: Path):
+    """Multi-year daily closes as their own evidence record, separate from the 14-day live market.
+
+    Kept additive rather than replacing the live market evidence: the short window stays the basis
+    for the indicators every other source is aligned to, while this record answers the question a
+    14-day chart cannot -- whether the current move is large or small by this asset's own standards.
+    """
+    from datetime import datetime, timezone
+
+    from .day1_mvp import Evidence
+
+    rows = load_ohlcv(history_path, coin, days=None)
+    windows = price_windows(rows)
+    dates, closes = downsample(rows)
+    return Evidence(
+        f"EV-HISTORY-{coin.upper()}-001", "Daily OHLCV history (5-year CSV)", str(history_path),
+        datetime.now(timezone.utc).isoformat(), "price_history", coin.upper(),
+        f"{rows[0]['date']} → {rows[-1]['date']}",
+        {"windows": windows, "dates": dates, "prices": closes, "rows": len(rows),
+         "date_start": rows[0]["date"], "date_end": rows[-1]["date"]},
+        0.95,
+        {"file": str(history_path), "rows": len(rows), "windows": sorted(windows)},
+        f"{coin.upper()} multi-year price context: return, volatility, drawdown and range position",
+    )
+
+
 def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm: bool = False,
         ohlcv_path: Path | None = None, time_budget_seconds: float = DEFAULT_TIME_BUDGET_SECONDS,
-        deadline: float | None = None) -> dict:
+        deadline: float | None = None, history_path: Path | None = None) -> dict:
     coin, question = validate_request(coin, question)
     started = time.perf_counter()
     if deadline is None:
@@ -345,6 +431,8 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
         market.content["prices"] = prices
         market.content["volumes"] = [row["volume"] for row in rows]
         market.content["dates"] = [row["date"] for row in rows]
+    if history_path:
+        evidence.append(_price_history_evidence(coin, history_path))
     result = {
         "coin": coin.upper(), "question": question,
         "summary": f"{coin.upper()} has a positive market signal; news, on-chain and social evidence require further validation.",
@@ -355,7 +443,9 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
         "disclaimer": "For research demonstration only; not investment advice.",
         "collection_log": collection_log,
     }
-    result["risk_factors"] = _dynamic_risk_factors(result, evidence, _signal_inventory(result, evidence))
+    signals = _signal_inventory(result, evidence)
+    result["stance"] = _market_stance(signals)
+    result["risk_factors"] = _dynamic_risk_factors(result, evidence, signals)
     llm_status = "offline_fallback"
     llm_info = llm_runtime_info()
     llm_seconds_remaining = round(deadline - time.monotonic(), 1)
@@ -392,7 +482,24 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
         f"- {key}: " + ", ".join(f"{sub_key}={sub_value}" for sub_key, sub_value in value.items()) if isinstance(value, dict) else f"- {key}: {value}"
         for key, value in display_indicators.items()
     )
-    (output_dir / "report.md").write_text(f"# {result['coin']} Market Research\n\n## Question\n{question}\n\n## Market Judgment\n{reasoning['market_judgment']}\n\n## Facts\n" + "\n".join(f"- {x}" for x in reasoning["facts"]) + "\n\n## Inferences\n" + "\n".join(f"- {x}" for x in reasoning["inferences"]) + f"\n\n## Conclusion\n{reasoning['conclusion']}\n\n## Confidence\n{reasoning['confidence']}\n\n## Indicators\n" + indicator_lines + "\n\n## Counter Evidence\n" + "\n".join(f"- {x}" for x in reasoning["counter_evidence"]) + "\n\n## Evidence Sources\n" + sources + "\n\n## Next Observations\n" + "\n".join(f"- {x}" for x in reasoning["observation_points"]) + "\n\n## Risks and Limitations\n" + "\n".join(f"- {x}" for x in result["risk_factors"]) + "\n\n_This is research support, not investment advice._\n", encoding="utf-8")
+    stance = result["stance"]
+    stance_block = (
+        f"**{stance['label']}（{stance['label_en']}）**　信心 {reasoning['confidence']}\n\n"
+        f"- 依據：{stance['basis']}\n"
+        f"- 訊號權重：多方 {stance['bull_weight']} / 空方 {stance['bear_weight']}（共 {stance['signal_count']} 項訊號）\n"
+        + "".join(f"- 主要推力：{driver['text']}（{driver['evidence_id']}）\n" for driver in stance["drivers"])
+    )
+    history = next((item for item in evidence if item.data_type == "price_history"), None)
+    history_block = ""
+    if history is not None:
+        history_block = "\n## Long-horizon Context\n" + "\n".join(
+            f"- {label}（{window['date_start']} → {window['date_end']}）: 報酬 {window['return_pct']}%"
+            f"／年化波動 {window['volatility_annualised_pct']}%"
+            f"／最大回撤 {window['max_drawdown_pct']}%"
+            f"／價格位於區間 {window['percentile_in_range']}% 分位"
+            for label, window in history.content["windows"].items()
+        ) + f"\n- 資料來源：{history.evidence_id}（{history.content['rows']} 個交易日）\n"
+    (output_dir / "report.md").write_text(f"# {result['coin']} Market Research\n\n## Question\n{question}\n\n## Stance\n{stance_block}\n## Market Judgment\n{reasoning['market_judgment']}\n{history_block}\n## Facts\n" + "\n".join(f"- {x}" for x in reasoning["facts"]) + "\n\n## Inferences\n" + "\n".join(f"- {x}" for x in reasoning["inferences"]) + f"\n\n## Conclusion\n{reasoning['conclusion']}\n\n## Confidence\n{reasoning['confidence']}\n\n## Indicators\n" + indicator_lines + "\n\n## Counter Evidence\n" + "\n".join(f"- {x}" for x in reasoning["counter_evidence"]) + "\n\n## Evidence Sources\n" + sources + "\n\n## Next Observations\n" + "\n".join(f"- {x}" for x in reasoning["observation_points"]) + "\n\n## Risks and Limitations\n" + "\n".join(f"- {x}" for x in result["risk_factors"]) + "\n\n_This is research support, not investment advice._\n", encoding="utf-8")
     (output_dir / "evidence.json").write_text(json.dumps([asdict(item) for item in evidence], indent=2), encoding="utf-8")
     skipped = [entry for entry in collection_log if "skipped" in entry]
     (output_dir / "execution_log.json").write_text(json.dumps({

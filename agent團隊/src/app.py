@@ -8,10 +8,12 @@ import os
 import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote
+from urllib.request import Request, urlopen
 
 from .errors import AgentInputError
-from .llm import llm_is_configured, llm_runtime_info
+from .llm import configured_provider, llm_is_configured, llm_runtime_info
 from .orchestrator import run, run_comparison
 
 
@@ -36,54 +38,120 @@ def load_dotenv(path: Path | None = None) -> list[str]:
 
 
 BASE_CSS = """
-:root{font-family:Inter,"Noto Sans TC","Microsoft JhengHei",sans-serif;color:#eaf1ff;background:#07111f;color-scheme:dark}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(circle at 85% 0,#173a62 0,#07111f 34%,#050b14 100%)}
-a{color:#67e4c2;text-decoration:none}.wrap{width:min(1120px,calc(100% - 40px));margin:auto;padding:48px 0 72px}
-.eyebrow{color:#67e4c2;font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
-h1{font-size:clamp(34px,5vw,58px);line-height:1.06;margin:12px 0 16px;letter-spacing:-.035em}h2{margin:0 0 18px;font-size:21px}
-.lead{max-width:740px;color:#a8b8ce;font-size:18px;line-height:1.7}.muted{color:#8193aa}.panel,.card{background:linear-gradient(145deg,#102238e8,#0b1728e8);border:1px solid #243b58;border-radius:18px;box-shadow:0 24px 70px #0004}
-.panel{padding:26px}.topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:24px}.back{padding:10px 14px;border:1px solid #2d4868;border-radius:10px;white-space:nowrap}
-.badge{display:inline-flex;align-items:center;gap:8px;background:#123a31;color:#67e4c2;border:1px solid #24634f;padding:7px 11px;border-radius:999px;font-size:13px;font-weight:800}
-.badge:before{content:"";width:7px;height:7px;border-radius:50%;background:#67e4c2;box-shadow:0 0 12px #67e4c2}
-.badge.fail{background:#3a1c1c;color:#ff9d9d;border-color:#6b2a2a}.badge.fail:before{background:#ff9d9d;box-shadow:0 0 12px #ff9d9d55}
-.form-grid{display:grid;grid-template-columns:180px 1fr;gap:18px}label{display:block;color:#9bacc2;font-size:13px;font-weight:700;margin-bottom:8px}
-select,input{width:100%;background:#07111f;color:#fff;border:1px solid #365170;border-radius:11px;padding:14px;font-size:16px;outline:none}
-select:focus,input:focus{border-color:#67e4c2;box-shadow:0 0 0 3px #67e4c222}.primary{margin-top:22px;background:#67e4c2;color:#05251d;border:0;border-radius:11px;padding:14px 22px;font-size:16px;font-weight:900;cursor:pointer}
-.primary:hover{background:#8aecd1}.primary:disabled{opacity:.65;cursor:wait}.feature-row{display:flex;flex-wrap:wrap;gap:10px;margin-top:24px}.feature{color:#8fa2ba;background:#091525;border:1px solid #1e3550;border-radius:999px;padding:7px 11px;font-size:12px}
-.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:26px 0}.card{padding:19px}.metric-label{color:#8fa2ba;font-size:13px}.metric-value{font-size:27px;font-weight:900;margin-top:8px;letter-spacing:-.02em}.metric-value.small{font-size:19px}.metric-sub{color:#8fa2ba;font-size:11px;margin-top:6px}
-.tabs{display:flex;gap:8px;padding:7px;background:#081525;border:1px solid #203852;border-radius:14px;margin:0 0 18px;overflow:auto}
-.tab{border:0;background:transparent;color:#8fa2ba;border-radius:9px;padding:11px 16px;font-size:14px;font-weight:800;cursor:pointer;white-space:nowrap}
-.tab[aria-selected="true"]{background:#17314d;color:#fff;box-shadow:inset 0 0 0 1px #315270}.tab-panel[hidden]{display:none}.tab-panel{animation:fade .2s ease}
-@keyframes fade{from{opacity:.3;transform:translateY(3px)}to{opacity:1;transform:none}}
-.report-head{display:flex;align-items:center;justify-content:space-between;gap:18px;padding-bottom:22px;border-bottom:1px solid #213751}.report-kicker{color:#67e4c2;font-size:11px;font-weight:900;letter-spacing:.14em;text-transform:uppercase}.report-meta{display:flex;gap:8px;flex-wrap:wrap}.meta-chip{padding:6px 9px;border-radius:999px;background:#0a1728;border:1px solid #263e5a;color:#91a5be;font-size:11px}
-.executive{display:grid;grid-template-columns:1fr 210px;gap:28px;padding:28px 0}.executive h2{font-size:26px;line-height:1.45;letter-spacing:-.02em;margin:8px 0 10px}.executive p{color:#a9b9cc;line-height:1.7;margin:0}.confidence-box{align-self:stretch;display:flex;flex-direction:column;justify-content:center;background:linear-gradient(145deg,#0d2e28,#0a1c27);border:1px solid #285746;border-radius:16px;padding:20px}.confidence-number{font-size:38px;font-weight:950;color:#67e4c2;letter-spacing:-.04em}.confidence-track{height:7px;background:#162c36;border-radius:999px;margin-top:13px;overflow:hidden}.confidence-fill{height:100%;background:linear-gradient(90deg,#2eb894,#7bf0d1);border-radius:inherit}.confidence-note{color:#8da9a3;font-size:11px;margin-top:9px}
-.report-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.insight-block{background:#091726;border:1px solid #203852;border-radius:15px;padding:20px}.insight-block.accent{background:#0c2523;border-color:#285346}.section-tag{display:inline-block;color:#8fa2ba;font-size:11px;font-weight:900;letter-spacing:.11em;text-transform:uppercase;margin-bottom:8px}.insight-block h3{margin:0 0 14px;font-size:18px}.insight-list{list-style:none;padding:0;margin:0;display:grid;gap:11px}.insight-list li{position:relative;padding-left:19px;color:#c9d5e4;line-height:1.6}.insight-list li:before{content:"";position:absolute;left:0;top:.7em;width:7px;height:7px;border-radius:50%;background:#67e4c2;box-shadow:0 0 9px #67e4c255}.insight-list.numbered{counter-reset:item}.insight-list.numbered li{counter-increment:item;padding-left:30px}.insight-list.numbered li:before{content:counter(item);top:.08em;width:21px;height:21px;display:grid;place-items:center;background:#193550;box-shadow:none;color:#9ec5ed;font-size:10px;font-weight:900}
-.conclusion{margin:16px 0;padding:24px;border-radius:16px;background:linear-gradient(135deg,#14324c,#10283b);border:1px solid #315776}.conclusion h3{font-size:20px;margin:7px 0 10px}.conclusion p{font-size:16px;line-height:1.75;color:#d8e4f0;margin:0}.risk-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}.observation{margin-top:16px}.disclaimer{display:flex;gap:10px;align-items:flex-start;margin-top:20px;padding-top:18px;border-top:1px solid #213751;color:#7f92aa;font-size:12px;line-height:1.6}.disclaimer strong{color:#a5b8ce;white-space:nowrap}
-.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px}th{color:#8fa2ba;font-weight:700}th,td{text-align:left;padding:13px 12px;border-bottom:1px solid #213751;vertical-align:top}tbody tr:hover{background:#10233a}
-.type-pill{display:inline-block;padding:4px 8px;border-radius:999px;background:#172d47;color:#a9caef}.score{color:#67e4c2;font-weight:800}
-.cite{display:inline-block;margin-left:5px;padding:1px 6px;border:1px solid #24634f;border-radius:999px;background:#0e2420;color:#67e4c2;font-size:10px;font-weight:800;text-decoration:none;vertical-align:text-bottom;white-space:nowrap}.cite:hover{background:#123a31}
-.run-summary{display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center;padding:20px;border:1px solid #28513f;background:#0c2923;border-radius:14px;margin-bottom:18px}.run-time{font-size:26px;font-weight:900;color:#67e4c2}
-.steps{display:grid;gap:9px}.step{display:grid;grid-template-columns:32px 1fr auto;gap:12px;align-items:center;padding:13px 15px;border:1px solid #203852;background:#0a1728;border-radius:12px}.step-index{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:#16372f;color:#67e4c2;font-weight:900}.step-name{font-weight:800}.step-meta{font-size:12px;color:#8193aa;margin-top:3px}.status{color:#67e4c2;font-size:12px;font-weight:900;text-transform:uppercase}
-details{margin-top:18px}summary{cursor:pointer;color:#8fa2ba}pre.raw{white-space:pre-wrap;overflow:auto;background:#07111f;border-radius:12px;padding:16px;color:#9fb0c7;font-size:12px}
-.loading{display:none;position:fixed;inset:0;z-index:10;background:#050b14dc;backdrop-filter:blur(8px);place-items:center;text-align:center}.loading.show{display:grid}.spinner{width:48px;height:48px;margin:0 auto 18px;border:4px solid #24415f;border-top-color:#67e4c2;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.loading-title{font-size:21px;font-weight:900}.loading-copy{color:#93a5bc;margin-top:8px}
-@media(max-width:760px){.wrap{width:min(100% - 28px,1120px);padding-top:32px}.form-grid,.metrics{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}.topbar{display:block}.back{display:inline-block;margin-top:16px}.run-summary,.executive,.report-grid,.risk-grid{grid-template-columns:1fr}.report-head{align-items:flex-start;flex-direction:column}.step{grid-template-columns:32px 1fr}.status{grid-column:2}}
-.chart-wrap{margin-top:4px}.chart-caption{display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;color:#8fa2ba;font-size:11px;margin-top:6px}
+:root{--brand:#ff6b35;--brand-2:#ff9a63;--brand-ink:#e2571f;--brand-soft:#ffede3;--brand-line:#fbd9c4;
+--ink:#16202b;--ink-2:#44515f;--muted:#8a97a6;--line:#f0e7e0;--line-2:#e6dad0;--surface:#fffaf6;--surface-2:#fff3ea;
+--ok:#0e8a66;--ok-soft:#e9f8f2;--ok-line:#c9ecdf;--warn:#b4761a;--warn-soft:#fff4e2;--warn-line:#f7e2bf;
+--bad:#c92a2f;--bad-soft:#feecec;--bad-line:#f7cfd0;--shadow:0 18px 44px rgba(22,32,43,.07);
+font-family:Inter,"Noto Sans TC","Microsoft JhengHei",sans-serif;color:var(--ink);background:#fffaf6;color-scheme:light}
+/* Viewport-anchored wash (background-attachment:fixed) so long report pages keep the peach
+   gradient while scrolling instead of fading to flat white after the first screen. */
+*{box-sizing:border-box}body{margin:0;min-height:100vh;-webkit-font-smoothing:antialiased;background-color:#fffaf6;
+background-image:radial-gradient(1200px 780px at 92% -6%,#ffdfc9 0,rgba(255,240,230,.55) 34%,rgba(255,250,246,0) 68%),
+radial-gradient(1000px 700px at -8% 108%,#ffe7d6 0,rgba(255,244,236,.45) 38%,rgba(255,250,246,0) 70%),
+linear-gradient(180deg,#fff9f4 0,#fffaf6 100%);background-attachment:fixed;background-repeat:no-repeat}
+:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+a{color:var(--brand-ink);text-decoration:none;transition:color .16s}a:hover{color:var(--brand)}
+.wrap{width:min(1120px,calc(100% - 40px));margin:auto;padding:48px 0 72px}
+.eyebrow{color:var(--brand);font-size:12px;font-weight:800;letter-spacing:.16em;text-transform:uppercase}
+h1{font-size:clamp(34px,5vw,58px);line-height:1.08;margin:12px 0 16px;letter-spacing:-.035em}h2{margin:0 0 18px;font-size:21px}
+.grad{background:linear-gradient(92deg,var(--brand),var(--brand-2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{max-width:740px;color:var(--ink-2);font-size:18px;line-height:1.75}.muted{color:var(--muted)}
+.panel,.card{background:#fff;border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}
+.panel{padding:28px}.topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:24px}
+.back{padding:11px 15px;border:1px solid var(--line-2);border-radius:11px;white-space:nowrap;color:var(--ink);background:#fff;font-weight:700;transition:.16s}
+.back:hover{border-color:var(--brand);color:var(--brand);box-shadow:0 8px 20px rgba(255,107,53,.16)}
+.badge{display:inline-flex;align-items:center;gap:8px;background:var(--brand-soft);color:var(--brand-ink);border:1px solid var(--brand-line);padding:7px 12px;border-radius:999px;font-size:13px;font-weight:800}
+.badge:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 3px rgba(255,107,53,.18)}
+.badge.fail{background:var(--bad-soft);color:var(--bad);border-color:var(--bad-line)}.badge.fail:before{background:var(--bad);box-shadow:0 0 0 3px rgba(201,42,47,.15)}
+.form-grid{display:grid;grid-template-columns:180px 1fr;gap:18px}label{display:block;color:var(--ink-2);font-size:13px;font-weight:700;margin-bottom:8px}
+select,input{width:100%;background:#fff;color:var(--ink);border:1px solid var(--line-2);border-radius:12px;padding:14px;font-size:16px;outline:none;transition:.16s}
+select:hover,input:hover{border-color:var(--brand-line)}select:focus,input:focus{border-color:var(--brand);box-shadow:0 0 0 4px rgba(255,107,53,.13)}
+.primary{margin-top:22px;background:var(--brand);color:#fff;border:0;border-radius:12px;padding:15px 24px;font-size:16px;font-weight:900;cursor:pointer;box-shadow:0 12px 26px rgba(255,107,53,.28);transition:.16s}
+.primary:hover{background:var(--brand-ink);box-shadow:0 14px 30px rgba(255,107,53,.34);transform:translateY(-1px)}
+.primary:disabled{opacity:.6;cursor:wait;transform:none;box-shadow:none}
+.feature-row{display:flex;flex-wrap:wrap;gap:9px;margin-top:24px}.feature{color:var(--brand-ink);background:var(--surface-2);border:1px solid var(--brand-line);border-radius:999px;padding:7px 12px;font-size:12px;font-weight:700}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:26px 0}
+.card{padding:20px;transition:transform .18s,box-shadow .18s}.metrics>.card:hover{transform:translateY(-2px);box-shadow:0 20px 40px rgba(22,32,43,.1)}
+.metric-label{color:var(--muted);font-size:13px;font-weight:700}.metric-value{font-size:27px;font-weight:900;margin-top:8px;letter-spacing:-.03em}.metric-value.small{font-size:19px}.metric-sub{color:var(--muted);font-size:11px;margin-top:6px;line-height:1.55}
+.tabs{display:flex;gap:6px;padding:6px;background:#fff;border:1px solid var(--line);border-radius:15px;margin:0 0 18px;overflow:auto;box-shadow:0 10px 26px rgba(22,32,43,.05)}
+.tab{border:0;background:transparent;color:var(--muted);border-radius:10px;padding:11px 17px;font-size:14px;font-weight:800;cursor:pointer;white-space:nowrap;transition:.16s}
+.tab:hover{background:var(--surface);color:var(--ink)}
+.tab[aria-selected="true"]{background:var(--brand);color:#fff;box-shadow:0 8px 18px rgba(255,107,53,.26)}
+.tab[aria-selected="true"] .muted{color:#fff;opacity:.82}.tab-panel[hidden]{display:none}.tab-panel{animation:fade .22s ease}
+@keyframes fade{from{opacity:.35;transform:translateY(4px)}to{opacity:1;transform:none}}
+.report-head{display:flex;align-items:center;justify-content:space-between;gap:18px;padding-bottom:22px;border-bottom:1px solid var(--line)}
+.report-kicker{color:var(--brand);font-size:11px;font-weight:900;letter-spacing:.14em;text-transform:uppercase}
+.report-meta{display:flex;gap:8px;flex-wrap:wrap}.meta-chip{padding:6px 10px;border-radius:999px;background:var(--surface);border:1px solid var(--line);color:var(--ink-2);font-size:11px;font-weight:700}
+.confidence-track{height:8px;background:#ffe6d8;border-radius:999px;margin-top:13px;overflow:hidden}
+.confidence-fill{height:100%;background:linear-gradient(90deg,var(--brand),var(--brand-2));border-radius:inherit}
+.confidence-note{color:var(--muted);font-size:11px;margin-top:9px}
+.report-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.insight-block{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px}
+.insight-block.accent{background:var(--surface-2);border-color:var(--brand-line)}
+.section-tag{display:inline-block;color:var(--muted);font-size:11px;font-weight:900;letter-spacing:.11em;text-transform:uppercase;margin-bottom:8px}
+.insight-block h3{margin:0 0 14px;font-size:18px;letter-spacing:-.01em}
+.insight-list{list-style:none;padding:0;margin:0;display:grid;gap:11px}.insight-list li{position:relative;padding-left:20px;color:var(--ink-2);line-height:1.7}
+.insight-list li:before{content:"";position:absolute;left:0;top:.68em;width:7px;height:7px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 3px rgba(255,107,53,.14)}
+.insight-list.numbered{counter-reset:item}.insight-list.numbered li{counter-increment:item;padding-left:31px}
+.insight-list.numbered li:before{content:counter(item);top:.02em;width:22px;height:22px;display:grid;place-items:center;background:var(--brand-soft);border:1px solid var(--brand-line);box-shadow:none;color:var(--brand-ink);font-size:10px;font-weight:900}
+.conclusion{position:relative;overflow:hidden;margin:16px 0;padding:24px 24px 24px 28px;border-radius:16px;background:linear-gradient(135deg,#fff1e8,#fffaf7);border:1px solid var(--brand-line)}
+.conclusion:before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:linear-gradient(180deg,var(--brand),var(--brand-2))}
+.conclusion h3{font-size:20px;margin:7px 0 10px}.conclusion p{font-size:16px;line-height:1.85;color:var(--ink);margin:0}
+.conclusion p+p{margin-top:14px}
+.risk-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}.observation{margin-top:16px}
+.disclaimer{display:flex;gap:10px;align-items:flex-start;margin-top:22px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12px;line-height:1.65}.disclaimer strong{color:var(--ink-2);white-space:nowrap}
+.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:14px}table{width:100%;border-collapse:collapse;font-size:13px}
+th{color:var(--muted);font-weight:800;background:var(--surface)}th,td{text-align:left;padding:13px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:var(--surface)}
+.type-pill{display:inline-block;padding:4px 9px;border-radius:999px;background:var(--surface-2);border:1px solid var(--brand-line);color:var(--brand-ink);font-weight:700}.score{color:var(--ok);font-weight:800}
+.stance-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:0 0 18px;padding:16px 18px;border-radius:14px;background:#fff;border:1px solid var(--line)}
+.stance{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:104px;padding:10px 18px;border-radius:12px;background:var(--line);color:var(--ink);font-size:22px;font-weight:950;letter-spacing:-.02em;line-height:1.15}
+.stance em{font-style:normal;font-size:10px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;opacity:.72;margin-top:3px}
+.stance.up{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}.stance.down{background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad-line)}
+.stance-basis{flex:1;min-width:240px;line-height:1.6}.stance-basis strong{font-size:15px}
+td.pos{color:var(--ok);font-weight:800}td.neg{color:var(--bad);font-weight:800}
+.digest{display:grid;gap:14px}.digest-item{background:#fff;border:1px solid var(--line);border-left:3px solid var(--brand-line);border-radius:12px;padding:15px 17px}
+.digest-item h4{margin:0 0 8px;font-size:15px;font-weight:900;letter-spacing:-.01em}.digest-item p{margin:0;color:var(--ink-2);line-height:1.85;font-size:14px}
+.digest-takeaway{margin:0 0 14px;padding:13px 16px;border-radius:12px;background:var(--surface-2);border:1px solid var(--brand-line);color:var(--brand-ink);font-weight:800;line-height:1.7;font-size:14px}
+.delta{display:inline-block;margin-left:8px;padding:2px 9px;border-radius:999px;border:1px solid var(--line-2);background:#fff;color:var(--ink-2);font-size:11px;font-weight:800;white-space:nowrap}
+.delta.up,.delta.down{border-color:var(--brand-line);color:var(--brand-ink);background:var(--brand-soft)}.delta.none{color:var(--muted)}
+.tag{display:inline-block;margin-left:5px;padding:2px 8px;border-radius:999px;font-size:10px;font-weight:800;white-space:nowrap;vertical-align:text-bottom}
+.tag.pos{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}.tag.neg{background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad-line)}
+.run-summary{display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center;padding:22px;border:1px solid var(--brand-line);background:linear-gradient(135deg,#fff2e9,#fffaf7);border-radius:15px;margin-bottom:18px}
+.run-time{font-size:26px;font-weight:900;color:var(--brand-ink);letter-spacing:-.03em}
+.steps{display:grid;gap:9px}.step{display:grid;grid-template-columns:32px 1fr auto;gap:12px;align-items:center;padding:14px 16px;border:1px solid var(--line);background:#fff;border-radius:13px;transition:.16s}
+.step:hover{border-color:var(--brand-line);box-shadow:0 10px 22px rgba(22,32,43,.06)}
+.step-index{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--brand-soft);border:1px solid var(--brand-line);color:var(--brand-ink);font-weight:900;font-size:13px}
+.step-name{font-weight:800}.step-meta{font-size:12px;color:var(--muted);margin-top:3px}.status{color:var(--ok);font-size:12px;font-weight:900;text-transform:uppercase}
+code{background:var(--surface-2);border:1px solid var(--brand-line);border-radius:6px;padding:1px 6px;font-size:.92em;color:var(--brand-ink)}
+details{margin-top:18px}summary{cursor:pointer;color:var(--muted);font-weight:700}summary:hover{color:var(--brand)}
+pre.raw{white-space:pre-wrap;overflow:auto;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:16px;color:var(--ink-2);font-size:12px;line-height:1.6}
+.loading{display:none;position:fixed;inset:0;z-index:10;background:rgba(255,250,246,.88);backdrop-filter:blur(8px);place-items:center;text-align:center}.loading.show{display:grid}
+.spinner{width:48px;height:48px;margin:0 auto 18px;border:4px solid #ffe0cd;border-top-color:var(--brand);border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+.loading-title{font-size:21px;font-weight:900}.loading-copy{color:var(--muted);margin-top:8px}
+.chart-wrap{margin-top:4px}.chart-caption{display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:11px;margin-top:8px}
 .ichart{position:relative;width:100%;margin-top:4px;cursor:crosshair}.ichart svg{display:block;width:100%;height:100%}
 .ichart-line,.ichart-dot,.ichart-tip{position:absolute;opacity:0;pointer-events:none;transition:opacity .12s ease}
-.ichart-line{top:0;bottom:0;width:1px;margin-left:-.5px;background:#3a5570}
-.ichart-dot{width:9px;height:9px;margin:-4.5px 0 0 -4.5px;border-radius:50%;background:#67e4c2;box-shadow:0 0 10px #67e4c2aa}
-.ichart-tip{left:0;top:0;z-index:3;background:#07111fee;border:1px solid #2d4868;border-radius:10px;padding:7px 10px;font-size:12px;line-height:1.45;color:#eaf1ff;white-space:nowrap;box-shadow:0 12px 28px #0006}
-.ichart-tip .t-label{display:block;color:#8fa2ba;font-size:10.5px;margin-bottom:2px}.ichart-tip b{color:#67e4c2;font-weight:900;letter-spacing:-.01em}
+.ichart-line{top:0;bottom:0;width:1px;margin-left:-.5px;background:#e0cec1}
+.ichart-dot{width:9px;height:9px;margin:-4.5px 0 0 -4.5px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 4px rgba(255,107,53,.18)}
+.ichart-tip{left:0;top:0;z-index:3;background:#fff;border:1px solid var(--line-2);border-radius:11px;padding:8px 11px;font-size:12px;line-height:1.45;color:var(--ink);white-space:nowrap;box-shadow:0 14px 30px rgba(22,32,43,.14)}
+.ichart-tip .t-label{display:block;color:var(--muted);font-size:10.5px;margin-bottom:2px}.ichart-tip b{color:var(--brand-ink);font-weight:900;letter-spacing:-.01em}
 .ichart.on .ichart-line,.ichart.on .ichart-dot,.ichart.on .ichart-tip{opacity:1}
-.sec{margin-bottom:16px}.sec-head{display:flex;align-items:center;gap:13px;margin-bottom:15px}
-.sec-num{flex:none;display:grid;place-items:center;width:30px;height:30px;border-radius:10px;background:#193550;border:1px solid #315270;color:#9ec5ed;font-size:14px;font-weight:900}
-.sec-title{margin:0;font-size:19px;letter-spacing:-.01em}.sec-sub{color:#8193aa;font-size:11px;font-weight:800;letter-spacing:.11em;text-transform:uppercase;margin-top:3px}
-.conf-badge{margin-left:auto;display:inline-flex;align-items:center;gap:7px;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:900;background:#123a31;color:#67e4c2;border:1px solid #24634f;white-space:nowrap}
-.conf-badge.mid{background:#193550;color:#9ec5ed;border-color:#315270}.conf-badge.low{background:#3a1c1c;color:#ff9d9d;border-color:#6b2a2a}
-sup.fn{line-height:0;margin-left:2px}sup.fn a{display:inline-block;min-width:15px;padding:1px 4px;border-radius:6px;background:#193550;border:1px solid #2b4c6d;color:#9ec5ed;font-size:10px;font-weight:900;text-align:center;text-decoration:none}sup.fn a:hover{background:#17314d;color:#fff}
-.src-list{list-style:none;padding:0;margin:0;display:grid;gap:10px}.src-item{display:grid;grid-template-columns:30px 1fr;gap:13px;align-items:start;padding:13px 15px;border:1px solid #203852;background:#091726;border-radius:12px;scroll-margin-top:20px}
-.src-item:target{border-color:#67e4c2;box-shadow:0 0 0 3px #67e4c222}.src-num{display:grid;place-items:center;height:24px;border-radius:8px;background:#193550;color:#9ec5ed;font-size:12px;font-weight:900}
-.src-name{font-size:15px;font-weight:800}.src-meta{color:#8193aa;font-size:11px;margin-top:5px;word-break:break-all}
+.sec{margin-bottom:16px}.sec-head{display:flex;align-items:center;gap:13px;margin-bottom:16px}
+.sec-num{flex:none;display:grid;place-items:center;width:31px;height:31px;border-radius:11px;background:var(--brand);color:#fff;font-size:14px;font-weight:900;box-shadow:0 8px 16px rgba(255,107,53,.24)}
+.sec-title{margin:0;font-size:19px;letter-spacing:-.015em}.sec-sub{color:var(--muted);font-size:11px;font-weight:800;letter-spacing:.11em;text-transform:uppercase;margin-top:3px}
+.conf-badge{margin-left:auto;display:inline-flex;align-items:center;gap:7px;padding:7px 13px;border-radius:999px;font-size:12px;font-weight:900;white-space:nowrap;background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}
+.conf-badge.mid{background:var(--warn-soft);color:var(--warn);border-color:var(--warn-line)}.conf-badge.low{background:var(--bad-soft);color:var(--bad);border-color:var(--bad-line)}
+sup.fn{line-height:0;margin-left:3px}sup.fn a{display:inline-block;min-width:15px;padding:1px 5px;border-radius:6px;background:var(--brand-soft);border:1px solid var(--brand-line);color:var(--brand-ink);font-size:10px;font-weight:900;text-align:center;text-decoration:none;transition:.14s}
+sup.fn a:hover{background:var(--brand);border-color:var(--brand);color:#fff}
+.src-list{list-style:none;padding:0;margin:0;display:grid;gap:10px}
+.src-item{display:grid;grid-template-columns:30px 1fr;gap:13px;align-items:start;padding:14px 16px;border:1px solid var(--line);background:#fff;border-radius:13px;scroll-margin-top:20px;transition:.16s}
+.src-item:hover{border-color:var(--brand-line);box-shadow:0 10px 22px rgba(22,32,43,.06)}
+.src-item:target{border-color:var(--brand);box-shadow:0 0 0 4px rgba(255,107,53,.14)}
+.src-num{display:grid;place-items:center;height:24px;border-radius:8px;background:var(--brand-soft);border:1px solid var(--brand-line);color:var(--brand-ink);font-size:12px;font-weight:900}
+.src-name{font-size:15px;font-weight:800;color:var(--ink)}.src-name:hover{color:var(--brand)}
+.src-meta{color:var(--muted);font-size:11px;margin-top:5px;word-break:break-all}
+@media(max-width:760px){.wrap{width:min(100% - 28px,1120px);padding-top:32px}.form-grid,.metrics{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}.topbar{display:block}.back{display:inline-block;margin-top:16px}.run-summary,.report-grid,.risk-grid{grid-template-columns:1fr}.report-head{align-items:flex-start;flex-direction:column}.step{grid-template-columns:32px 1fr}.status{grid-column:2}.sec-head{flex-wrap:wrap}.conf-badge{margin-left:43px}}
 """
 
 
@@ -121,7 +189,7 @@ def _format_chart_value(value: float, decimals: int) -> str:
 
 
 def _interactive_chart(chart_id: str, values: list[float], point_labels: list[str], baseline: float | None = None,
-                       unit: str = "", height: int = 180, color: str = "#67e4c2") -> str:
+                       unit: str = "", height: int = 180, color: str = "#ff6b35") -> str:
     """Single-series line chart with a mouse-tracked crosshair, marker dot and tooltip.
 
     The SVG is stretched horizontally (preserveAspectRatio="none") so point i always sits at
@@ -155,10 +223,10 @@ def _interactive_chart(chart_id: str, values: list[float], point_labels: list[st
     if baseline is not None:
         baseline_y = y(baseline)
         baseline_html = (
-            f'<line x1="0" y1="{baseline_y:.1f}" x2="1000" y2="{baseline_y:.1f}" stroke="#3a5570" '
+            f'<line x1="0" y1="{baseline_y:.1f}" x2="1000" y2="{baseline_y:.1f}" stroke="#dcc9bc" '
             f'stroke-width="1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>'
         )
-    area = f'<polygon points="0,{height} {points} 1000,{height}" fill="{color}" opacity="0.07"/>' if count > 1 else ""
+    area = f'<polygon points="0,{height} {points} 1000,{height}" fill="{color}" opacity="0.1"/>' if count > 1 else ""
     data = html.escape(json.dumps(series, ensure_ascii=False), quote=True)
     return (
         f'<div class="ichart" id="{chart_id}" style="height:{height}px" data-series="{data}">'
@@ -170,6 +238,153 @@ def _interactive_chart(chart_id: str, values: list[float], point_labels: list[st
         f'<div class="ichart-tip"></div></div>'
         + _CHART_SCRIPT.replace("__ID__", chart_id)
     )
+
+
+_DIGEST_SECTION = {
+    "type": "object",
+    "properties": {
+        "topic": {"type": "string"},
+        "summary": {"type": "string"},
+        "source_numbers": {"type": "array", "items": {"type": "integer"}},
+    },
+    "required": ["topic", "summary", "source_numbers"],
+    "additionalProperties": False,
+}
+_DIGEST_GROUP = {
+    "type": "object",
+    "properties": {"takeaway": {"type": "string"}, "sections": {"type": "array", "items": _DIGEST_SECTION}},
+    "required": ["takeaway", "sections"],
+    "additionalProperties": False,
+}
+_DIGEST_SCHEMA = {
+    "type": "object",
+    "properties": {"news": _DIGEST_GROUP, "social": _DIGEST_GROUP, "announcement": _DIGEST_GROUP},
+    "required": ["news", "social", "announcement"],
+    "additionalProperties": False,
+}
+_DIGEST_INSTRUCTIONS = (
+    "你是加密貨幣市場研究員。以下是針對 {coin} 蒐集到的新聞標題、社群討論與官方公告，每則都有編號。\n"
+    "請用繁體中文，為 news / social / announcement 三組各自產出重點整理：\n"
+    "1. sections：依主題分組（每組 2-4 個主題），每個主題的 summary 要 2-4 句、具體說明該主題在講什麼、"
+    "牽涉哪些機構或數字、對 {coin} 的意義，不要只是把標題翻譯或複述。\n"
+    "2. source_numbers：列出該主題引用到的項目編號。\n"
+    "3. takeaway：一句話總結該組整體訊號。\n"
+    "重要限制：你只拿得到標題與發佈時間，沒有內文。只能陳述標題明確傳達或可合理推得的內容，"
+    "不確定的地方要寫成推測（例如「標題顯示…，但未說明細節」），絕對不要編造數字、引述或事件。"
+    "若某一組沒有資料，該組 sections 回空陣列、takeaway 寫「本次無資料」。\n\n"
+)
+
+
+def _summarize_sources(coin: str, groups: dict[str, list[dict]], timeout: int = 45) -> tuple[dict | None, str]:
+    """Ask the configured LLM for a Chinese digest of headline-level news/social/announcements.
+
+    Returns (digest, reason). `digest` is None whenever summarisation is unavailable and `reason`
+    explains why in Chinese, so the page can fall back to the plain headline list and still tell
+    the reader what happened (an exhausted free-tier quota looks nothing like a network failure)."""
+    if not llm_is_configured():
+        return None, "尚未設定 LLM API Key"
+    if not any(groups.values()):
+        return None, "本次沒有可摘要的來源"
+    prompt = _DIGEST_INSTRUCTIONS.format(coin=coin) + json.dumps(groups, ensure_ascii=False)
+    provider = configured_provider()
+    try:
+        if provider == "gemini":
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": _DIGEST_SCHEMA,
+                    "temperature": 0.3,
+                },
+            }
+            endpoint = ("https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{quote(os.getenv('GEMINI_MODEL', 'gemini-3.6-flash'), safe='')}:generateContent")
+            request = Request(endpoint, data=json.dumps(payload).encode(), method="POST", headers={
+                "x-goog-api-key": os.getenv("GEMINI_API_KEY", ""),
+                "Content-Type": "application/json",
+                "User-Agent": "hoyabit-market-research-agent/1.0",
+            })
+            with urlopen(request, timeout=timeout) as response:
+                raw = json.loads(response.read().decode())
+            parts = (raw.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+            text = "".join(part.get("text", "") for part in parts)
+        elif provider == "openai":
+            payload = {
+                "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+                "input": prompt,
+                "text": {"format": {"type": "json_schema", "name": "source_digest", "strict": True,
+                                    "schema": _DIGEST_SCHEMA}},
+                "store": False,
+            }
+            request = Request("https://api.openai.com/v1/responses", data=json.dumps(payload).encode(),
+                              method="POST", headers={"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}",
+                                                      "Content-Type": "application/json"})
+            with urlopen(request, timeout=timeout) as response:
+                raw = json.loads(response.read().decode())
+            text = raw.get("output_text") or ""
+            if not text:
+                for item in raw.get("output", []):
+                    for content in item.get("content", []):
+                        if content.get("type") in {"output_text", "text"}:
+                            text = content.get("text", "")
+                            break
+        else:
+            return None, f"未支援的 LLM provider：{provider}"
+        digest = json.loads(text)
+        if not all(key in digest for key in ("news", "social", "announcement")):
+            return None, "模型回應缺少必要欄位"
+        return digest, ""
+    except HTTPError as error:  # the headline list is always a valid fallback
+        if error.code == 429:
+            return None, "LLM API 配額已用盡（免費方案每日上限），稍後再試"
+        return None, f"LLM API 回應錯誤（HTTP {error.code}）"
+    except URLError:
+        return None, "無法連線到 LLM API"
+    except (ValueError, KeyError, TypeError) as error:
+        return None, f"摘要回應解析失敗（{type(error).__name__}）"
+
+
+# Whale balances arrive as a point-in-time snapshot with no history, so the UI keeps its own small
+# ledger of past runs purely to render a change indicator. Presentation-only: nothing here feeds
+# back into evidence, indicators or reasoning, and every failure degrades to "no comparison".
+WHALE_HISTORY_PATH = Path("outputs-day5/whale_history.json")
+WHALE_HISTORY_LIMIT = 30
+
+
+def _load_whale_history() -> dict:
+    try:
+        history = json.loads(WHALE_HISTORY_PATH.read_text(encoding="utf-8"))
+        return history if isinstance(history, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _whale_previous_snapshot(coin: str, current_fetched_at: str, labels: list[str]) -> tuple[dict, str]:
+    """Return ({wallet label: balance}, fetched_at) for the most recent comparable earlier run.
+
+    Comparable means it shares at least one wallet label, so a snapshot from a different address
+    set (fixtures, or a changed curated list) is skipped instead of blocking the comparison."""
+    tracked = set(labels)
+    for snapshot in reversed(_load_whale_history().get(coin) or []):
+        balances = snapshot.get("balances") or {}
+        if snapshot.get("fetched_at") != current_fetched_at and tracked & set(balances):
+            return balances, str(snapshot.get("fetched_at") or "")
+    return {}, ""
+
+
+def _whale_record_snapshot(coin: str, fetched_at: str, wallets: list[dict]) -> None:
+    history = _load_whale_history()
+    snapshots = [entry for entry in (history.get(coin) or []) if entry.get("fetched_at") != fetched_at]
+    snapshots.append({
+        "fetched_at": fetched_at,
+        "balances": {wallet["label"]: wallet["balance"] for wallet in wallets},
+    })
+    history[coin] = snapshots[-WHALE_HISTORY_LIMIT:]
+    try:
+        WHALE_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        WHALE_HISTORY_PATH.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _confidence_level(confidence: float) -> tuple[str, str]:
@@ -184,7 +399,7 @@ def _home_page() -> str:
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <title>HOYA BIT 市場研究 Agent</title><style>{BASE_CSS}</style></head><body>
     <main class="wrap"><div class="eyebrow">HOYA BIT · Evidence-first AI</div>
-    <h1>加密貨幣市場研究<br>AI Agent</h1>
+    <h1>加密貨幣市場研究<br><span class="grad">AI Agent</span></h1>
     <p class="lead">輸入幣種與研究問題，系統會整合市場、新聞、鏈上與社群資料，完成證據驗證、指標分析與 AI 推理。</p>
     <section class="panel" style="margin-top:34px"><form method="post" id="research-form">
     <div class="form-grid"><div><label for="coin">研究幣種</label><select id="coin" name="coin">
@@ -213,34 +428,48 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     def metric(value, suffix=""):
         return "N/A" if value is None else f"{html.escape(str(value))}{suffix}"
 
+    def clock(value) -> str:
+        """Trim an ISO timestamp to minutes so tooltips, tables and captions stay readable.
+
+        Returns raw text: chart labels are JSON-encoded (escaped by the caller) and HTML uses
+        escape at the point of use, so escaping here would double-encode."""
+        return str(value)[:16].replace("T", " ")
+
     evidence_by_id = {item["evidence_id"]: item for item in evidence}
     # Footnote numbering is the position in the evidence list, so one evidence_id keeps the same
     # number everywhere on the page and always points at that entry of the source list.
     footnote_number = {item["evidence_id"]: index for index, item in enumerate(evidence, 1)}
-    citation_pattern = re.compile(
-        r"\[?(" + "|".join(re.escape(eid) for eid in sorted(evidence_by_id, key=len, reverse=True)) + r")\]?"
-    ) if evidence_by_id else None
+    id_alternation = "|".join(re.escape(eid) for eid in sorted(evidence_by_id, key=len, reverse=True))
+    citation_pattern = re.compile(r"\[?(" + id_alternation + r")\]?") if evidence_by_id else None
+    # Facts often arrive as "[EV-MARKET-001]: 已取得…"; a footnote marker before the text would
+    # leave a dangling colon, so a leading citation is moved to the end of the sentence instead.
+    leading_citation = re.compile(r"^\[?(" + id_alternation + r")\]?\s*[:：]\s*") if evidence_by_id else None
+
+    def footnote(evidence_id: str) -> str:
+        item = evidence_by_id[evidence_id]
+        return (
+            f'<sup class="fn"><a href="#src-{footnote_number[evidence_id]}" '
+            f'title="{html.escape(evidence_id)}：{html.escape(item["source"])}">'
+            f'{footnote_number[evidence_id]}</a></sup>'
+        )
 
     def linkify(text: str) -> str:
         """Turn inline evidence ids into superscript footnotes pointing at the source list."""
-        escaped = html.escape(str(text))
+        raw = str(text).strip()
         if citation_pattern is None:
-            return escaped
-        return citation_pattern.sub(
-            lambda m: (
-                f'<sup class="fn"><a href="#src-{footnote_number[m.group(1)]}" '
-                f'title="{html.escape(m.group(1))}：{html.escape(evidence_by_id[m.group(1)]["source"])}">'
-                f'{footnote_number[m.group(1)]}</a></sup>'
-            ),
-            escaped,
-        )
+            return html.escape(raw)
+        moved = leading_citation.match(raw)
+        if moved:
+            raw = raw[moved.end():]
+        body = citation_pattern.sub(lambda m: footnote(m.group(1)), html.escape(raw))
+        return body + footnote(moved.group(1)) if moved else body
 
     source_items = "".join(
         f'<li class="src-item" id="src-{index}"><span class="src-num">{index}</span><div>'
         f'<a class="src-name" href="{html.escape(item["source_url"], quote=True)}" target="_blank" rel="noopener">'
         f'{html.escape(item["source"])} ↗</a>'
         f'<div class="src-meta">{html.escape(item["evidence_id"])} · {html.escape(item["data_type"])}'
-        f' · 取得於 {html.escape(item["fetched_at"])} · 可靠度 {item["reliability_score"]}</div>'
+        f' · 取得於 {html.escape(clock(item["fetched_at"]))} · 可靠度 {item["reliability_score"]}</div>'
         f'<div class="src-meta">{html.escape(item["source_url"])}</div></div></li>'
         for index, item in enumerate(evidence, 1)
     ) or '<li class="src-item"><span class="src-num">–</span><div>本次沒有可引用的來源。</div></li>'
@@ -250,7 +479,7 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
         f"<td><strong>{html.escape(item['evidence_id'])}</strong></td>"
         f"<td><a href=\"{html.escape(item['source_url'], quote=True)}\" target=\"_blank\" rel=\"noopener\">{html.escape(item['source'])}</a></td>"
         f"<td><span class=\"type-pill\">{html.escape(item['data_type'])}</span></td>"
-        f"<td>{html.escape(item['fetched_at'])}</td>"
+        f"<td>{html.escape(clock(item['fetched_at']))}</td>"
         f"<td class=\"score\">{item['reliability_score']}</td></tr>"
         for item in evidence
     )
@@ -280,11 +509,38 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     funding_bias = funding_bias_labels.get(derivatives_item["content"].get("bias") if derivatives_item else None, "N/A")
     whale_item = next((item for item in evidence if item["data_type"] == "whale"), None)
     whale_wallets = (whale_item["content"].get("wallets") if whale_item else None) or []
+    previous_balances, previous_seen_at = _whale_previous_snapshot(
+        result["coin"],
+        whale_item["fetched_at"] if whale_item else "",
+        [wallet["label"] for wallet in whale_wallets],
+    )
+    if whale_item and whale_wallets:
+        _whale_record_snapshot(result["coin"], whale_item["fetched_at"], whale_wallets)
+
+    def whale_delta_html(wallet: dict) -> str:
+        previous = previous_balances.get(wallet["label"])
+        if previous is None:
+            return '<span class="delta none">首次紀錄</span>'
+        change = wallet["balance"] - previous
+        if abs(change) < 1e-9:
+            return '<span class="delta none">＝ 與前次持平</span>'
+        percent = (change / previous * 100) if previous else 0.0
+        arrow = "▲" if change > 0 else "▼"
+        return (
+            f'<span class="delta {"up" if change > 0 else "down"}">{arrow} {change:+,.4f} '
+            f'（{percent:+.2f}%）</span>'
+        )
+
     whale_rows = "".join(
         f'<li><a href="{html.escape(wallet["explorer_url"], quote=True)}" target="_blank" rel="noopener">{html.escape(wallet["label"])}</a>：'
-        f'{wallet["balance"]:,} {html.escape(result["coin"])}</li>'
+        f'{wallet["balance"]:,} {html.escape(result["coin"])} {whale_delta_html(wallet)}</li>'
         for wallet in whale_wallets
     ) or "<li>此幣種尚未支援巨鯨錢包追蹤，或本次資料暫時無法取得。</li>"
+    whale_compare_note = (
+        f"與 {html.escape(clock(previous_seen_at))} 的前次查詢比較"
+        if previous_seen_at and any(wallet["label"] in previous_balances for wallet in whale_wallets)
+        else "本次為第一筆紀錄，下次查詢起會顯示餘額增減"
+    )
     vegas_item = next((item for item in evidence if item["data_type"] == "vegas_channel"), None)
     vegas_trend_labels = {"bullish_aligned": "多頭排列", "bearish_aligned": "空頭排列", "mixed": "訊號不一"}
     vegas_signal_labels = {"bull_entry": "多頭進場", "bear_entry": "空頭進場", "take_profit_bull": "多頭停利", "take_profit_bear": "空頭停利"}
@@ -321,8 +577,8 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
         text = (post.get("title") or post.get("text") or "")[:100]
         url = post.get("url", "")
         link = f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener">{html.escape(text)}</a>' if url else html.escape(text)
-        tags = "".join(f'<span class="cite" style="background:#123a31;color:#67e4c2;border-color:#24634f">{html.escape(word)}</span>' for word in post.get("matched_positive") or [])
-        tags += "".join(f'<span class="cite" style="background:#3a1c1c;color:#ff9d9d;border-color:#6b2a2a">{html.escape(word)}</span>' for word in post.get("matched_negative") or [])
+        tags = "".join(f'<span class="tag pos">{html.escape(word)}</span>' for word in post.get("matched_positive") or [])
+        tags += "".join(f'<span class="tag neg">{html.escape(word)}</span>' for word in post.get("matched_negative") or [])
         return f"<li>{link}{tags}</li>"
 
     social_rows = "".join(social_row(post) for post in social_posts) or "<li>暫無社群資料。</li>"
@@ -335,8 +591,7 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     lsratio_chart = _interactive_chart(
         "chart-lsratio",
         [point["long_pct"] for point in lsratio_history],
-        # Binance timestamps are full ISO strings; minutes precision keeps the tooltip readable.
-        [str(point["time"])[:16].replace("T", " ") for point in lsratio_history],
+        [clock(point["time"]) for point in lsratio_history],
         baseline=50.0, unit="%",
     )
 
@@ -367,18 +622,137 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
         for entry in (announcement_content.get("items") or []) if entry.get("url")
     ) or "<li>官方公告來源本次不可用。</li>"
 
+    # Headlines are all the collectors store (no article bodies), so the digest reorganises and
+    # explains them in Chinese rather than inventing detail. Numbering is per group and drives the
+    # trailing source markers, keeping the prose free of inline links.
+    digest_sources = {
+        "news": [
+            {"n": index, "title": article["title"], "published": article.get("published", ""), "url": article["url"]}
+            for index, article in enumerate((a for a in news_articles if a.get("url")), 1)
+        ],
+        "social": [
+            {"n": index, "title": (post.get("title") or post.get("text") or "")[:200],
+             "published": post.get("published", ""), "url": post.get("url", "")}
+            for index, post in enumerate(social_posts, 1)
+        ],
+        "announcement": [
+            {"n": index, "title": entry["title"], "published": entry.get("published", ""), "url": entry["url"]}
+            for index, entry in enumerate((e for e in (announcement_content.get("items") or []) if e.get("url")), 1)
+        ],
+    }
+    digest, digest_error = _summarize_sources(result["coin"], {
+        group: [{"n": item["n"], "title": item["title"], "published": item["published"]} for item in items]
+        for group, items in digest_sources.items()
+    })
+
+    def digest_ref(group: str, number) -> str:
+        item = next((entry for entry in digest_sources[group] if entry["n"] == number), None)
+        if not item:
+            return ""
+        if not item["url"]:
+            return f'<sup class="fn"><span title="{html.escape(item["title"])}">{item["n"]}</span></sup>'
+        return (
+            f'<sup class="fn"><a href="{html.escape(item["url"], quote=True)}" target="_blank" rel="noopener" '
+            f'title="{html.escape(item["title"])}">{item["n"]}</a></sup>'
+        )
+
+    def digest_html(group: str, fallback_rows: str, empty_text: str) -> str:
+        items = digest_sources[group]
+        if not items:
+            return f'<div class="muted">{empty_text}</div>'
+        sections = ((digest or {}).get(group) or {}).get("sections") or []
+        raw_list = (
+            f'<details><summary>查看原始標題與連結（{len(items)} 則）</summary>'
+            f'<ul class="insight-list" style="margin-top:12px">{fallback_rows}</ul></details>'
+        )
+        if not sections:
+            reason = digest_error or "模型本次未產出此分組的摘要"
+            return (
+                f'<div class="muted" style="margin-bottom:10px">摘要暫時無法產生：{html.escape(reason)}。以下顯示原始標題。</div>'
+                f'<ul class="insight-list">{fallback_rows}</ul>'
+            )
+        takeaway = ((digest or {}).get(group) or {}).get("takeaway") or ""
+        blocks = "".join(
+            f'<div class="digest-item"><h4>{html.escape(str(section.get("topic", "")))}</h4>'
+            f'<p>{html.escape(str(section.get("summary", "")))}'
+            f'{"".join(digest_ref(group, number) for number in section.get("source_numbers") or [])}</p></div>'
+            for section in sections
+        )
+        takeaway_html = f'<p class="digest-takeaway">{html.escape(takeaway)}</p>' if takeaway else ""
+        return f'{takeaway_html}<div class="digest">{blocks}</div>{raw_list}'
+
+    news_digest = digest_html("news", news_rows, "本次沒有取得新聞資料。")
+    social_digest = digest_html("social", social_rows, "本次沒有取得社群資料。")
+    announcement_digest = digest_html("announcement", announcement_rows, "官方公告來源本次不可用。")
+    digest_note = (
+        "摘要由 AI 依據下列標題與發佈時間整理，資料來源僅收錄標題（未抓取全文），"
+        "因此摘要呈現的是標題層級的重點與其推論，細節請點開原文確認。"
+    )
+
+    stance = result.get("stance") or {}
+    stance_class = {"bullish": " up", "bearish": " down"}.get(stance.get("stance"), "")
+    stance_chip = (
+        f'<span class="stance{stance_class}">{html.escape(str(stance.get("label", "N/A")))}'
+        f'<em>{html.escape(str(stance.get("label_en", "")))}</em></span>'
+        if stance else ""
+    )
+    stance_drivers = "".join(
+        f'<li>{linkify(driver["text"] + "（" + driver["evidence_id"] + "）")}'
+        f'<span class="muted">　權重 {driver["weight"]}</span></li>'
+        for driver in stance.get("drivers") or []
+    ) or "<li>本次沒有單一方向的主要推力，判讀維持中性。</li>"
+
+    history_item = next((item for item in evidence if item["data_type"] == "price_history"), None)
+    history_content = (history_item or {}).get("content") or {}
+    history_windows = history_content.get("windows") or {}
+    window_labels = {"14d": "近 14 天", "90d": "近 90 天", "365d": "近 1 年", "full": "全期間"}
+    history_rows = "".join(
+        f'<tr><td><strong>{html.escape(window_labels.get(label, label))}</strong>'
+        f'<div class="src-meta">{html.escape(str(window["date_start"]))} → {html.escape(str(window["date_end"]))}'
+        f'（{window["days"]} 天）</div></td>'
+        f'<td class="{"pos" if (window.get("return_pct") or 0) > 0 else "neg"}">{metric(window.get("return_pct"), "%")}</td>'
+        f'<td>{metric(window.get("volatility_annualised_pct"), "%")}</td>'
+        f'<td class="neg">{metric(window.get("max_drawdown_pct"), "%")}</td>'
+        f'<td>{metric(window.get("percentile_in_range"), "%")}</td></tr>'
+        for label, window in history_windows.items()
+    )
+    history_chart = _interactive_chart(
+        "chart-history", history_content.get("prices") or [], history_content.get("dates") or [],
+        unit=" USD", height=200,
+    )
+    history_caption = (
+        f"{html.escape(str(history_content.get('date_start', '')))} → {html.escape(str(history_content.get('date_end', '')))}"
+        f"（{history_content.get('rows', 0)} 個交易日，圖表等距取樣 {len(history_content.get('prices') or [])} 點）"
+        if history_content else "未載入長期歷史資料"
+    )
+
+    tvl_item = next((item for item in evidence if item["data_type"] == "tvl"), None)
+    tvl_content = (tvl_item or {}).get("content") or {}
+    tvl_history = tvl_content.get("history") or []
+    tvl_direction_labels = {"expanding": "鏈上資金流入（擴張）", "contracting": "鏈上資金流出（收縮）", "flat": "大致持平", "unknown": "資料不可用"}
+    tvl_chart = _interactive_chart(
+        "chart-tvl",
+        [round(point["tvl_usd"] / 1e9, 3) for point in tvl_history],
+        [point["time"] for point in tvl_history],
+        unit=" B USD", height=180,
+    )
+    tvl_caption = (
+        f"{html.escape(str(tvl_history[0]['time']))} → {html.escape(str(tvl_history[-1]['time']))}"
+        f"（共 {len(tvl_history)} 天）" if len(tvl_history) > 1 else "資料點不足"
+    )
+
     price_series = ((next((item for item in evidence if item["data_type"] == "market"), None) or {}).get("content") or {})
     price_values = price_series.get("prices") or []
     price_dates = price_series.get("dates") or [f"第 {i + 1} 天" for i in range(len(price_values))]
     price_chart = _interactive_chart("chart-price", price_values, price_dates, unit=" USD", height=220)
     price_caption = f"{html.escape(str(price_dates[0]))} → {html.escape(str(price_dates[-1]))}（共 {len(price_values)} 個資料點）" if len(price_values) > 1 else "資料點不足"
     lsratio_caption = (
-        f"{html.escape(lsratio_history[0]['time'][:16])} → {html.escape(lsratio_history[-1]['time'][:16])}（共 {len(lsratio_history)} 個資料點）"
-        if len(lsratio_history) > 1 else "資料點不足"
+        f"{html.escape(clock(lsratio_history[0]['time']))} → {html.escape(clock(lsratio_history[-1]['time']))}"
+        f"（共 {len(lsratio_history)} 個資料點）" if len(lsratio_history) > 1 else "資料點不足"
     )
     fng_caption = (
-        f"{html.escape(str(fng_history[0]['time'])[:16])} → {html.escape(str(fng_history[-1]['time'])[:16])}（共 {len(fng_history)} 個資料點）"
-        if len(fng_history) > 1 else "資料點不足"
+        f"{html.escape(clock(fng_history[0]['time']))} → {html.escape(clock(fng_history[-1]['time']))}"
+        f"（共 {len(fng_history)} 個資料點）" if len(fng_history) > 1 else "資料點不足"
     )
 
     reasoning = result["reasoning"]
@@ -392,6 +766,44 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
         content = "".join(f"<li>{linkify(item)}</li>" for item in items)
         return f'<ul class="{class_name}">{content}</ul>'
 
+    def split_blocks(text: str, min_chars: int = 24, orphan_chars: int = 12) -> list[str]:
+        """Break a run-on judgement into readable blocks at sentence and clause enders.
+
+        The model returns everything as one long line. Clauses are accumulated until a block is
+        substantial (min_chars) so the split never leaves a two-word fragment; a short tail is
+        only kept separate when it can stand alone (orphan_chars), otherwise it joins the previous
+        block."""
+        clauses = [part.strip() for part in re.findall(r"[^。！？；!?;]+[。！？；!?;]*", str(text)) if part.strip()]
+        blocks: list[str] = []
+        current = ""
+        for clause in clauses:
+            current += clause
+            if len(current) >= min_chars:
+                blocks.append(current)
+                current = ""
+        if current:
+            if blocks and len(current) < orphan_chars:
+                blocks[-1] += current
+            else:
+                blocks.append(current)
+        return blocks or [str(text)]
+
+    def paragraphs(text: str) -> str:
+        return "".join(f"<p>{linkify(block)}</p>" for block in split_blocks(text))
+
+    # The offline/fallback reasoning path often returns the same sentence for both fields; showing
+    # it twice (headline + conclusion box) reads as a bug, so keep only the fuller of the two.
+    judgment_text = str(reasoning["market_judgment"]).strip()
+    conclusion_text = str(reasoning["conclusion"]).strip()
+    squashed = (re.sub(r"\s+", "", judgment_text), re.sub(r"\s+", "", conclusion_text))
+    if squashed[0] in squashed[1] or squashed[1] in squashed[0]:
+        judgment_html, conclusion_html = "", paragraphs(max((conclusion_text, judgment_text), key=len))
+    else:
+        judgment_html = (
+            f'<h2 style="font-size:22px;line-height:1.6;letter-spacing:-.02em;margin:0 0 16px">{linkify(judgment_text)}</h2>'
+        )
+        conclusion_html = paragraphs(conclusion_text)
+
     vegas_1h_state = vegas_item["content"].get("1h") if vegas_item else None
     volume_spike_text = "是（2倍以上）" if vegas_1h_state and vegas_1h_state.get("volume_spike") else "否" if vegas_1h_state else "N/A"
 
@@ -401,11 +813,7 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     <main class="wrap"><div class="topbar"><div><span class="badge">分析完成</span>
     <h1 style="font-size:clamp(32px,4vw,48px)">{html.escape(result['coin'])} 市場研究報告</h1>
     <div class="muted">{html.escape(result['question'])}</div></div><a class="back" href="/">＋ 新增研究</a></div>
-    <div class="metrics"><div class="card"><div class="metric-label">AI 信心分數</div><div class="metric-value">{metric(result['reasoning'].get('confidence'))}</div></div>
-    <div class="card"><div class="metric-label">1H RSI(6)</div><div class="metric-value">{metric(vegas_1h_state.get('rsi') if vegas_1h_state else None)}</div><div class="metric-sub">Vegas 通道執行週期</div></div>
-    <div class="card"><div class="metric-label">1H 成交量爆量</div><div class="metric-value small">{volume_spike_text}</div><div class="metric-sub">是否超過均量兩倍</div></div>
-    <div class="card"><div class="metric-label">資金費率</div><div class="metric-value">{metric(funding_rate, '%')}</div><div class="metric-sub">{html.escape(funding_bias)}</div></div></div>
-    <nav class="tabs" role="tablist" aria-label="研究結果分頁">
+    <nav class="tabs" role="tablist" aria-label="研究結果分頁" style="margin-top:28px">
     <button class="tab" role="tab" aria-selected="true" aria-controls="overview">研究摘要</button>
     <button class="tab" role="tab" aria-selected="false" aria-controls="charts">互動圖表</button>
     <button class="tab" role="tab" aria-selected="false" aria-controls="evidence">Evidence <span class="muted">({len(evidence)})</span></button>
@@ -417,8 +825,15 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     <article class="insight-block sec" style="margin-top:22px">
     <div class="sec-head"><div class="sec-num">1</div><div><h3 class="sec-title">結論</h3><div class="sec-sub">Conclusion</div></div>
     <span class="conf-badge{confidence_class}">信心 {confidence_label}／{confidence}%</span></div>
-    <h2 style="font-size:22px;line-height:1.5;letter-spacing:-.02em;margin:0 0 14px">{linkify(reasoning['market_judgment'])}</h2>
-    <div class="conclusion" style="margin:0"><p>{linkify(reasoning['conclusion'])}</p></div>
+    <div class="stance-row">{stance_chip}
+    <div class="stance-basis"><strong>{html.escape(str(stance.get('basis', '')))}</strong>
+    <div class="src-meta">多方權重 {stance.get('bull_weight', 0)}／空方權重 {stance.get('bear_weight', 0)}
+    ／共 {stance.get('signal_count', 0)} 項訊號，門檻：淨優勢 25% 以上才給方向</div></div></div>
+    {judgment_html}
+    <div class="conclusion" style="margin:0">{conclusion_html}</div>
+    <details style="margin-top:14px"><summary>這個立場是怎麼算出來的？</summary>
+    <ul class="insight-list" style="margin-top:12px">{stance_drivers}</ul>
+    <div class="metric-sub" style="margin-top:10px">立場由證據訊號加權計算，非模型自由生成；同一批證據永遠得到同一個立場，離線模式也一致。</div></details>
     <div class="confidence-track" style="margin-top:16px"><div class="confidence-fill" style="width:{confidence}%"></div></div>
     <div class="confidence-note">分析信心度 {confidence}%（{confidence_label}）／依資料一致性與來源可靠度綜合評估</div></article>
     <article class="insight-block sec"><div class="sec-head"><div class="sec-num">2</div>
@@ -450,6 +865,24 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     <div class="muted" style="font-size:13px;margin-bottom:6px">資料來源：market evidence 的每日收盤價（USD）</div>
     {price_chart}
     <div class="chart-caption"><span>{price_caption}</span><span>移動滑鼠可顯示該日日期與收盤價</span></div></article>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Long-horizon context</span><h3>長期價格脈絡（5 年日線）</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:6px">資料來源：本地 5 年日線 CSV（Binance 公開日線，2021-07 起）。
+    其餘來源皆為 14 天窗口，這張表用來回答「現在這個波動，以這個幣自己的歷史標準來看算大還算小」。</div>
+    {history_chart}
+    <div class="chart-caption"><span>{history_caption}</span><span>移動滑鼠可顯示該日日期與收盤價</span></div>
+    <div class="table-wrap" style="margin-top:14px"><table><thead><tr><th>期間</th><th>報酬</th><th>年化波動</th><th>最大回撤</th><th>價格區間分位</th></tr></thead>
+    <tbody>{history_rows}</tbody></table></div>
+    <div class="metric-sub" style="margin-top:10px">「價格區間分位」＝目前收盤價落在該期間高低點之間的位置；接近 0% 代表貼近期間低點，接近 100% 代表貼近高點。</div></article>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Chain fundamentals · TVL</span><h3>鏈上鎖倉量（TVL）</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:6px">資料來源：DefiLlama {html.escape(str(tvl_content.get('chain', 'N/A')))} 鏈 TVL（免金鑰）。
+    TVL 反映真實鎖進鏈上的資金，可用來檢驗價格變動有沒有基本面支撐。</div>
+    <div class="metrics" style="grid-template-columns:repeat(3,1fr);margin:0 0 14px">
+    <div class="card"><div class="metric-label">目前 TVL</div><div class="metric-value">{('$' + format(tvl_content['tvl_usd'] / 1e9, ',.2f') + ' B') if tvl_content.get('tvl_usd') else 'N/A'}</div></div>
+    <div class="card"><div class="metric-label">近 30 天變化</div><div class="metric-value">{metric(tvl_content.get('change_30d_pct'), '%')}</div>
+    <div class="metric-sub">{html.escape(tvl_direction_labels.get(tvl_content.get('direction'), 'N/A'))}</div></div>
+    <div class="card"><div class="metric-label">近 90 天變化</div><div class="metric-value">{metric(tvl_content.get('change_pct'), '%')}</div></div></div>
+    {tvl_chart}
+    <div class="chart-caption"><span>{tvl_caption}</span><span>移動滑鼠可顯示該日 TVL（十億美元）</span></div></article>
     <article class="insight-block" style="margin-top:16px"><span class="section-tag">Long/short position ratio</span><h3>大戶多空持倉比走勢</h3>
     <div class="muted" style="font-size:13px;margin-bottom:6px">資料來源：Binance 大戶持倉量多空比（非帳戶數）；虛線為 50% 多空中性水位</div>
     <div class="metrics" style="grid-template-columns:repeat(3,1fr);margin:0 0 14px">
@@ -459,12 +892,16 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     <div class="muted" style="margin-bottom:8px">{html.escape(lsratio_bias_labels.get(lsratio_content.get('bias'), 'N/A'))}</div>
     {lsratio_chart}
     <div class="chart-caption"><span>{lsratio_caption}</span><span>移動滑鼠可顯示該時點與多方佔比 %</span></div></article>
-    <article class="insight-block accent" style="margin-top:16px"><span class="section-tag">Vegas Channel + RSI strategy</span><h3>Vegas 通道狀態（4H 趨勢 / 1H 執行）</h3>
-    <div style="margin-bottom:12px"><span class="badge{'' if vegas_alignment and vegas_alignment.get('passed') else ' fail'}">{'通過' if vegas_alignment and vegas_alignment.get('passed') else '不通過'}</span>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Vegas Channel + RSI strategy</span><h3>Vegas 通道狀態（4H 趨勢 / 1H 執行）</h3>
+    <div style="margin-bottom:14px"><span class="badge{'' if vegas_alignment and vegas_alignment.get('passed') else ' fail'}">{'通過' if vegas_alignment and vegas_alignment.get('passed') else '不通過'}</span>
     <span class="muted" style="margin-left:10px">{html.escape(vegas_alignment.get('note')) if vegas_alignment else '資料暫時無法取得'}</span></div>
+    <div class="metrics" style="grid-template-columns:repeat(3,1fr);margin:0 0 14px">
+    <div class="card"><div class="metric-label">1H RSI(6)</div><div class="metric-value">{metric(vegas_1h_state.get('rsi') if vegas_1h_state else None)}</div><div class="metric-sub">Vegas 通道執行週期</div></div>
+    <div class="card"><div class="metric-label">1H 成交量爆量</div><div class="metric-value small">{volume_spike_text}</div><div class="metric-sub">是否超過均量兩倍</div></div>
+    <div class="card"><div class="metric-label">資金費率</div><div class="metric-value">{metric(funding_rate, '%')}</div><div class="metric-sub">{html.escape(funding_bias)}</div></div></div>
     <ul class="insight-list">{vegas_html}</ul>
     <div class="metric-sub" style="margin-top:10px">大小時區方向須一致才「通過」；EMA144~987 通道 + RSI(6) + 成交量脈衝確認，需 1000 根K棒歷史，與其他 14 天指標的資料窗口不同</div></article>
-    <article class="insight-block accent" style="margin-top:16px"><span class="section-tag">Macro backdrop</span><h3>總體經濟背景：恐懼貪婪指數與聯準會</h3>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Macro backdrop</span><h3>總體經濟背景：恐懼貪婪指數與聯準會</h3>
     <div class="muted" style="font-size:13px;margin-bottom:6px">資料來源：alternative.me（全市場，非單一幣種）；虛線為 50 中性水位</div>
     <div class="metrics" style="grid-template-columns:repeat(2,1fr);margin:0 0 14px">
     <div class="card"><div class="metric-label">恐懼貪婪指數</div><div class="metric-value">{metric(macro_content.get('fear_greed_value'))}</div>
@@ -475,18 +912,21 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     <div class="chart-caption"><span>{fng_caption}</span><span>移動滑鼠可顯示該時點與指數值</span></div>
     <div class="section-tag" style="margin-top:16px">Federal Reserve 貨幣政策發布</div>
     <ul class="insight-list">{fed_rows}</ul></article>
-    <div class="report-grid" style="margin-top:16px"><article class="insight-block"><span class="section-tag">News basis</span><h3>消息面依據：新聞標題</h3>
-    <ul class="insight-list">{news_rows}</ul></article>
-    <article class="insight-block"><span class="section-tag">Social basis</span><h3>消息面依據：社群討論關鍵字</h3>
-    <ul class="insight-list">{social_rows}</ul>
-    <div class="metric-sub" style="margin-top:10px">綠色徽章＝正向關鍵字，紅色徽章＝負向關鍵字，兩者相減決定情緒判斷</div></article></div>
-    <div class="report-grid" style="margin-top:16px"><article class="insight-block accent"><span class="section-tag">Known whale wallets</span><h3>已知大戶錢包餘額</h3>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">News digest</span><h3>消息面重點整理：新聞</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:14px">{digest_note}</div>
+    {news_digest}</article>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Social digest</span><h3>消息面重點整理：社群討論</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:14px">來源為公開社群貼文標題，情緒判斷仍以正負向關鍵字計數為準，摘要僅供理解討論在談什麼。</div>
+    {social_digest}</article>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Official announcements</span><h3>官方公告重點整理</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:14px">來源：{html.escape(str((announcement_item or {}).get('source', 'N/A')))}
+    ／{'第一方官方 feed' if announcement_content.get('first_party') else '官方網域限定的新聞聚合（非第一方 feed，可靠度較低）'}</div>
+    {announcement_digest}</article>
+    <article class="insight-block" style="margin-top:16px"><span class="section-tag">Known whale wallets</span><h3>已知大戶錢包餘額</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:10px">{whale_compare_note}</div>
     <ul class="insight-list">{whale_rows}</ul>
-    <div class="metric-sub" style="margin-top:10px">僅追蹤已知大型交易所/機構地址的即時餘額，非全網即時巨鯨偵測；目前僅支援 BTC/ETH/BNB</div></article>
-    <article class="insight-block accent"><span class="section-tag">Official announcements</span><h3>官方公告</h3>
-    <ul class="insight-list">{announcement_rows}</ul>
-    <div class="metric-sub" style="margin-top:10px">來源：{html.escape(str((announcement_item or {}).get('source', 'N/A')))}
-    ／{'第一方官方 feed' if announcement_content.get('first_party') else '官方網域限定的新聞聚合（非第一方 feed，可靠度較低）'}</div></article></div></section>
+    <div class="metric-sub" style="margin-top:10px">僅追蹤已知大型交易所/機構地址的即時餘額，非全網即時巨鯨偵測；目前僅支援 BTC/ETH/BNB。
+    增減為兩次查詢之間的餘額差，交易所錢包的流入流出成因很多，不等同買賣方向。</div></article></section>
     <section class="panel tab-panel" id="evidence" role="tabpanel" hidden><h2>Evidence 資料清單</h2>
     <div class="table-wrap"><table><thead><tr><th>Evidence ID</th><th>資料來源</th><th>類型</th><th>取得時間</th><th>可靠度</th></tr></thead><tbody>{rows}</tbody></table></div></section>
     <section class="panel tab-panel" id="execution" role="tabpanel" hidden><div class="run-summary"><div>
@@ -555,7 +995,7 @@ def _comparison_page(payload: dict) -> str:
         reasoning = payload["results"][coin]["reasoning"]
         confidence = max(0, min(100, round(float(reasoning.get("confidence", 0)) * 100)))
         return f"""<article class="insight-block"><span class="section-tag">{html.escape(coin)} 個別結論</span>
-        <h3>信心度 {confidence}%</h3><p style="color:#c9d5e4;line-height:1.7">{html.escape(reasoning['market_judgment'])}</p>
+        <h3>信心度 {confidence}%</h3><p style="color:var(--ink-2);line-height:1.7">{html.escape(reasoning['market_judgment'])}</p>
         <div class="metric-sub" style="margin-top:10px">Evidence {len(payload['results'][coin]['evidence_ids'])} 筆
         ／完整報告輸出於 <code>outputs-day5/comparison/{html.escape(coin)}/report.md</code></div></article>"""
 
@@ -603,12 +1043,16 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._send(_comparison_page(payload))
                 return
+            history_path = Path("data") / f"{coin}.csv"
             result = run(
                 coin,
                 question,
                 Path("outputs-day5"),
                 live=True,
                 use_llm=llm_is_configured(),
+                # The 5-year CSV is local and free: always use it for long-horizon context, while
+                # the live market adapter keeps supplying the 14-day series the indicators run on.
+                history_path=history_path if history_path.is_file() else None,
             )
         except AgentInputError as error:
             self._send(
