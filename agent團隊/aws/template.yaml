@@ -54,7 +54,9 @@ Resources:
       Runtime: python3.12
       Handler: lambda_handler.handler
       Role: !GetAtt AgentRole.Arn
-      Timeout: 300
+      # 900s is the Lambda maximum and must exceed the orchestrator's 720s (7+3+2 min) ceiling --
+      # at the previous 300s the function was killed mid-run whenever the crawl phase ran long.
+      Timeout: 900
       MemorySize: 1024
       Code:
         S3Bucket: !Ref CodeBucket

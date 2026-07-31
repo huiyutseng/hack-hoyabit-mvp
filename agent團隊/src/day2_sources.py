@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from html import unescape
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+from urllib.robotparser import RobotFileParser
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
@@ -313,7 +315,95 @@ def _mentions_coin(text: str, coin: str) -> bool:
     return any(alias in lowered for alias in _coin_aliases(coin))
 
 
-def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None, limit: int = 5) -> Evidence:
+# Publishers whose article pages are fetchable without JS and whose robots.txt permits it (verified
+# 2026-07-31). Google News links are deliberately absent: they are JS redirect pages that yield no
+# text, and news.google.com/robots.txt disallows everything for *.
+FULLTEXT_DOMAINS = {"cointelegraph.com", "decrypt.co"}
+_FULLTEXT_MAX_CHARS = 4000
+_ROBOTS_CACHE: dict[str, RobotFileParser | None] = {}
+
+
+def _robots_allows(url: str, user_agent: str = "hoyabit-research-agent") -> bool:
+    """Check robots.txt before fetching an article. Cached per host; unreadable means do not crawl.
+
+    robots.txt is fetched with our own User-Agent rather than via `RobotFileParser.read()`: that
+    helper uses the bare `Python-urllib` agent, which these publishers reject with 403, and the
+    parser then interprets the 403 as `disallow_all` -- refusing pages the site actually permits.
+    """
+    host = urlparse(url).netloc
+    if host not in _ROBOTS_CACHE:
+        parser = RobotFileParser()
+        try:
+            body = _get_bytes(f"https://{host}/robots.txt", timeout=8).decode("utf-8", errors="replace")
+            parser.parse(body.splitlines())
+        except Exception:
+            parser = None  # unreadable robots.txt is treated as "do not crawl"
+        _ROBOTS_CACHE[host] = parser
+    parser = _ROBOTS_CACHE[host]
+    return bool(parser and parser.can_fetch(user_agent, url))
+
+
+def _extract_article_text(html: str) -> str:
+    """Pull the article body out of a page with regex only (no third-party parser available).
+
+    Paragraphs are filtered by a price-token density test because crypto publishers wrap articles in
+    live ticker widgets; those render as <p> blocks full of symbols and percentages and would
+    otherwise dominate the extracted text.
+    """
+    body = re.sub(r"(?is)<(script|style|nav|header|footer|aside|form)[^>]*>.*?</\1>", " ", html)
+    kept = []
+    for raw in re.findall(r"(?is)<p[^>]*>(.*?)</p>", body):
+        text = re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", raw))).strip()
+        if len(text) < 80:
+            continue
+        tokens = text.split()
+        ticker_like = sum(1 for token in tokens if token.startswith("$") or token.endswith("%"))
+        if tokens and ticker_like / len(tokens) > 0.2:
+            continue
+        kept.append(text)
+    return "\n".join(kept)[:_FULLTEXT_MAX_CHARS]
+
+
+def enrich_with_fulltext(items: list[dict], deadline: float | None = None, timeout: int = 8,
+                         max_articles: int = 8) -> list[dict]:
+    """Fetch article bodies for whitelisted domains, stopping at the deadline.
+
+    Every article is independent: a timeout, a 403 or a robots.txt refusal downgrades that one item
+    back to lede level and never affects the rest. `deadline` is an absolute time.monotonic() value
+    so the crawl phase can be capped without the caller tracking elapsed time.
+    """
+    fetched = 0
+    for item in items:
+        if fetched >= max_articles:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            item["fulltext_status"] = "skipped:deadline"
+            continue
+        url = item.get("url") or ""
+        if urlparse(url).netloc.removeprefix("www.") not in FULLTEXT_DOMAINS:
+            item["fulltext_status"] = "skipped:not_whitelisted"
+            continue
+        if not _robots_allows(url):
+            item["fulltext_status"] = "skipped:robots"
+            continue
+        try:
+            html = _get_bytes(url, timeout=timeout).decode("utf-8", errors="replace")
+            text = _extract_article_text(html)
+        except Exception as error:
+            item["fulltext_status"] = f"failed:{type(error).__name__}"
+            continue
+        fetched += 1
+        if text:
+            item["fulltext"] = text
+            item["fulltext_chars"] = len(text)
+            item["fulltext_status"] = "ok"
+        else:
+            item["fulltext_status"] = "empty"
+    return items
+
+
+def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None, limit: int = 5,
+                   fulltext: bool = False, deadline: float | None = None) -> Evidence:
     """Recent news, preferring articles that ship a lede over headline-only search results.
 
     Publisher feeds are best-effort enrichment: each one is tried independently and a failure just
@@ -355,11 +445,17 @@ def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None, limit: int = 
     if not items:
         raise ValueError("RSS returned no articles")
 
+    if fulltext:
+        enrich_with_fulltext(items, deadline=deadline)
+
     with_summary = sum(1 for item in items if item["has_summary"])
+    with_fulltext = sum(1 for item in items if item.get("fulltext"))
     return Evidence(
         "EV-NEWS-001", "Google News RSS + publisher feeds", feed_url, datetime.now(timezone.utc).isoformat(),
-        "news", coin, "14d", {"items": items, "summarised_count": with_summary}, 0.60,
-        {"feed_url": feed_url, "article_count": len(items), "with_lede": with_summary, "items": items},
+        "news", coin, "14d",
+        {"items": items, "summarised_count": with_summary, "fulltext_count": with_fulltext}, 0.60,
+        {"feed_url": feed_url, "article_count": len(items), "with_lede": with_summary,
+         "with_fulltext": with_fulltext, "items": items},
         f"Recent news context for {coin}"
     )
 
@@ -722,31 +818,96 @@ def _fallback_evidence(label: str, coin: str, error: Exception) -> Evidence | No
     )
 
 
-def collect_evidence(coin: str = "ETH", live: bool = False, deadline: float | None = None) -> tuple[list[Evidence], list[str]]:
-    """Collect live data when requested, otherwise use deterministic fallback.
+# Sources grouped into domain agents. Each agent owns one research aspect and runs independently,
+# so wall-clock becomes the slowest agent instead of the sum of all sources. Grouping (rather than
+# one thread per source) keeps related calls to the same host sequential -- hammering Binance with
+# three simultaneous requests is how free endpoints start rate-limiting.
+COLLECTION_AGENTS = (
+    ("news_agent", "新聞面", ("news",)),
+    ("social_agent", "社群面", ("social",)),
+    ("market_agent", "市場價格", ("market",)),
+    ("technical_agent", "技術與衍生品", ("vegas_channel", "long_short_ratio", "derivatives")),
+    ("onchain_agent", "鏈上面", ("onchain", "whale", "tvl")),
+    ("macro_agent", "總經與官方", ("macro", "announcement")),
+)
 
-    `deadline` is an absolute time.monotonic() value acting as a collection watchdog: it is checked
-    between sources, so the worst-case overshoot is one source timeout rather than the full remaining
-    source list. Sources skipped this way are logged as `<label>:skipped:deadline`, which is
-    deliberately distinct from `:fallback:` so a demo run can tell a slow network from a dead API.
+
+def _run_source(label: str, loader, coin: str, deadline: float | None,
+                loader_kwargs: dict | None = None) -> tuple[Evidence | None, str]:
+    """Run one source with the deadline check and fallback policy, returning (evidence, log entry).
+
+    `deadline` is the watchdog for this call; `loader_kwargs` is what the adapter itself needs --
+    kept separate because the news adapter takes its own `deadline` for the crawl phase.
+    """
+    if deadline is not None and time.monotonic() >= deadline:
+        skipped = _fallback_evidence(label, coin, TimeoutError("collection deadline exceeded"))
+        return skipped, f"{label}:skipped:deadline"
+    try:
+        return loader(coin, **(loader_kwargs or {})), f"{label}:success"
+    except Exception as error:
+        fallback = _fallback_evidence(label, coin, error)
+        if fallback is None:
+            raise
+        return fallback, f"{label}:fallback:{type(error).__name__}"
+
+
+def collect_evidence_detailed(coin: str = "ETH", live: bool = False, deadline: float | None = None,
+                              fulltext: bool = False, parallel: bool = True
+                              ) -> tuple[list[Evidence], list[str], list[dict]]:
+    """Collect evidence with domain agents running concurrently.
+
+    Returns (evidence, log, agent_report). Evidence is re-sorted into the canonical source order
+    afterwards so that concurrency never changes the report: evidence numbering drives the
+    footnotes, and footnotes that move between runs would be worse than a slower pipeline.
     """
     if not live:
-        return mock_evidence(coin), ["mock_mode"]
-    evidence, log = [], []
-    for label, loader in _SOURCE_LOADERS:
-        if deadline is not None and time.monotonic() >= deadline:
-            skipped = _fallback_evidence(label, coin, TimeoutError("collection deadline exceeded"))
-            if skipped is not None:
-                evidence.append(skipped)
-                log.append(f"{label}:skipped:deadline")
-            continue
-        try:
-            evidence.append(loader(coin))
-            log.append(f"{label}:success")
-        except Exception as error:
-            fallback = _fallback_evidence(label, coin, error)
-            if fallback is None:
-                raise
-            evidence.append(fallback)
-            log.append(f"{label}:fallback:{type(error).__name__}")
+        return mock_evidence(coin), ["mock_mode"], []
+
+    loaders = dict(_SOURCE_LOADERS)
+    canonical_order = [label for label, _ in _SOURCE_LOADERS]
+
+    def run_agent(name: str, zh_label: str, labels: tuple[str, ...]) -> dict:
+        started = time.monotonic()
+        collected: list[tuple[str, Evidence]] = []
+        entries: list[str] = []
+        for label in labels:
+            kwargs = {"fulltext": fulltext, "deadline": deadline} if label == "news" else None
+            evidence, entry = _run_source(label, loaders[label], coin, deadline, kwargs)
+            entries.append(entry)
+            if evidence is not None:
+                collected.append((label, evidence))
+        return {
+            "agent": name, "label": zh_label, "sources": list(labels), "collected": collected,
+            "log": entries, "duration_ms": round((time.monotonic() - started) * 1000, 1),
+        }
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=len(COLLECTION_AGENTS), thread_name_prefix="agent") as pool:
+            futures = [pool.submit(run_agent, *agent) for agent in COLLECTION_AGENTS]
+            reports = [future.result() for future in futures]
+    else:
+        reports = [run_agent(*agent) for agent in COLLECTION_AGENTS]
+
+    by_label = {label: evidence for report in reports for label, evidence in report["collected"]}
+    evidence = [by_label[label] for label in canonical_order if label in by_label]
+    log = [entry for label in canonical_order for report in reports
+           for entry in report["log"] if entry.startswith(f"{label}:")]
+    agent_report = [
+        {key: value for key, value in report.items() if key != "collected"} for report in reports
+    ]
+    return evidence, log, agent_report
+
+
+def collect_evidence(coin: str = "ETH", live: bool = False, deadline: float | None = None,
+                     fulltext: bool = False) -> tuple[list[Evidence], list[str]]:
+    """Collect live data when requested, otherwise use deterministic fallback.
+
+    Thin wrapper over `collect_evidence_detailed` for callers that do not need the per-agent report.
+
+    `deadline` is an absolute time.monotonic() value acting as a collection watchdog: it is checked
+    before each source, so the worst-case overshoot is one source timeout rather than the full
+    remaining source list. Sources skipped this way are logged as `<label>:skipped:deadline`, which
+    is deliberately distinct from `:fallback:` so a demo run can tell a slow network from a dead API.
+    """
+    evidence, log, _ = collect_evidence_detailed(coin, live=live, deadline=deadline, fulltext=fulltext)
     return evidence, log

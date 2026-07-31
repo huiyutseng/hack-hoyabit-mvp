@@ -8,24 +8,27 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .comparison import build_profile, compare_profiles, comparison_markdown
-from .day2_sources import collect_evidence
+from .day2_sources import collect_evidence_detailed
 from .validation import validate_evidence
 from .errors import AgentInputError, validate_request
-from .llm import analyze_with_llm, llm_runtime_info
+from .llm import analyze_with_llm, critique_with_llm, llm_runtime_info
 from .ohlcv import downsample, load_ohlcv, price_windows
 
 
 _TREND_LABELS = {"bullish_aligned": "多頭排列", "bearish_aligned": "空頭排列", "mixed": "訊號不一"}
 _SIGNAL_LABELS = {"bull_entry": "多頭進場", "bear_entry": "空頭進場", "take_profit_bull": "多頭停利", "take_profit_bear": "空頭停利"}
 
-# Total wall-clock budget for one analysis. The competition allows 15 minutes; this sits far below
-# that so a slow venue network degrades to offline reasoning instead of running out the clock and
-# scoring zero. Collection gets the larger share, and whatever is left (bounded by
-# _LLM_MIN_SECONDS) is offered to the LLM -- if less than that remains, the LLM call is skipped
-# outright rather than started and abandoned mid-flight.
-DEFAULT_TIME_BUDGET_SECONDS = 300.0
-_COLLECTION_BUDGET_RATIO = 0.7
+# Total wall-clock budget for one analysis. The competition allows 15 minutes; this sits below that
+# so a slow venue network degrades to offline reasoning instead of running out the clock.
+# Three phases with independent ceilings, sized to finish inside the competition's 15-minute limit
+# with room to spare. Each phase ends as soon as its work is done -- the ceiling is a cap, not a
+# target, and a typical live run finishes all three in well under a minute.
+COLLECTION_PHASE_SECONDS = 420.0   # 7 min: gather evidence, including full-text crawling
+REASONING_PHASE_SECONDS = 180.0    # 3 min: organise the evidence into a cited report
+CRITIC_PHASE_SECONDS = 120.0       # 2 min: audit the report against its own evidence
+DEFAULT_TIME_BUDGET_SECONDS = COLLECTION_PHASE_SECONDS + REASONING_PHASE_SECONDS + CRITIC_PHASE_SECONDS
 _LLM_MIN_SECONDS = 20.0
+_CRITIC_MIN_SECONDS = 15.0
 
 
 def _signal_inventory(result: dict, evidence: list) -> list[dict]:
@@ -434,13 +437,22 @@ def _price_history_evidence(coin: str, history_path: Path):
 
 def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm: bool = False,
         ohlcv_path: Path | None = None, time_budget_seconds: float = DEFAULT_TIME_BUDGET_SECONDS,
-        deadline: float | None = None, history_path: Path | None = None) -> dict:
+        deadline: float | None = None, history_path: Path | None = None,
+        fulltext: bool = False) -> dict:
     coin, question = validate_request(coin, question)
     started = time.perf_counter()
     if deadline is None:
         deadline = time.monotonic() + time_budget_seconds
-    collection_deadline = min(deadline, time.monotonic() + time_budget_seconds * _COLLECTION_BUDGET_RATIO)
-    evidence, collection_log = collect_evidence(coin, live=live, deadline=collection_deadline if live else None)
+    phase_started = time.monotonic()
+    collection_deadline = min(deadline, phase_started + COLLECTION_PHASE_SECONDS)
+    evidence, collection_log, agent_report = collect_evidence_detailed(
+        coin, live=live, deadline=collection_deadline if live else None, fulltext=fulltext,
+    )
+    # The crawl phase ends the moment it is done; the report phase starts immediately rather than
+    # waiting out the remaining ceiling.
+    phase_timings = {"collection_ms": round((time.monotonic() - phase_started) * 1000, 1)}
+    reasoning_started = time.monotonic()
+    reasoning_deadline = min(deadline, reasoning_started + REASONING_PHASE_SECONDS)
     market = next((item for item in evidence if item.data_type == "market"), None)
     if ohlcv_path:
         rows = load_ohlcv(ohlcv_path, coin, days=15)
@@ -470,7 +482,7 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
     result["risk_factors"] = _dynamic_risk_factors(result, evidence, signals)
     llm_status = "offline_fallback"
     llm_info = llm_runtime_info()
-    llm_seconds_remaining = round(deadline - time.monotonic(), 1)
+    llm_seconds_remaining = round(reasoning_deadline - time.monotonic(), 1)
     if use_llm and llm_seconds_remaining < _LLM_MIN_SECONDS:
         # Skip rather than start: a call begun with 3 seconds left burns the budget and still fails.
         llm_status = "fallback:TimeBudgetExceeded"
@@ -491,6 +503,43 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
             result["reasoning"] = _offline_reasoning(result, evidence, f"LLM failed: {type(error).__name__}")
     else:
         result["reasoning"] = _offline_reasoning(result, evidence)
+    phase_timings["reasoning_ms"] = round((time.monotonic() - reasoning_started) * 1000, 1)
+
+    # Phase 3: audit. The critic sees the finished analysis and its evidence, and may only annotate
+    # and lower confidence -- it never rewrites the conclusion, because a critic that edits the work
+    # is just a second analyst and the reader loses the independent check.
+    critic_started = time.monotonic()
+    critic_deadline = min(deadline, critic_started + CRITIC_PHASE_SECONDS)
+    critic_status, critique = "skipped:disabled", None
+    if use_llm:
+        critic_seconds_remaining = round(critic_deadline - time.monotonic(), 1)
+        if critic_seconds_remaining < _CRITIC_MIN_SECONDS:
+            critic_status = "skipped:TimeBudgetExceeded"
+        else:
+            try:
+                # Validate before committing to `critique`: a critique that cites evidence which
+                # does not exist is itself a hallucination, and accepting it would let it lower
+                # confidence and display invented findings.
+                candidate = critique_with_llm(coin, question, result, _llm_evidence_payload(evidence))
+                unknown = {
+                    finding.get("evidence_id") for finding in candidate.get("findings", [])
+                } - set(result["evidence_ids"]) - {"N/A", "", None}
+                if unknown:
+                    raise ValueError(f"Critic cited unknown evidence IDs: {sorted(unknown)}")
+                critique = candidate
+                critic_status = "success"
+            except Exception as error:
+                critic_status = f"fallback:{type(error).__name__}"
+    if critique:
+        adjustment = float(critique.get("confidence_adjustment") or 0)
+        original = float(result["reasoning"].get("confidence", 0) or 0)
+        adjusted = max(0.0, min(1.0, original + adjustment))
+        critique["original_confidence"] = round(original, 4)
+        critique["adjusted_confidence"] = round(adjusted, 4)
+        result["reasoning"]["confidence"] = round(adjusted, 4)
+    result["critique"] = critique
+    phase_timings["critic_ms"] = round((time.monotonic() - critic_started) * 1000, 1)
+
     validation_errors = validate_evidence(evidence, result["evidence_ids"])
     if validation_errors:
         raise ValueError("Evidence validation failed: " + "; ".join(validation_errors))
@@ -511,6 +560,19 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
         f"- 訊號權重：多方 {stance['bull_weight']} / 空方 {stance['bear_weight']}（共 {stance['signal_count']} 項訊號）\n"
         + "".join(f"- 主要推力：{driver['text']}（{driver['evidence_id']}）\n" for driver in stance["drivers"])
     )
+    critique_block = ""
+    if critique:
+        verdict_labels = {"pass": "通過", "concerns": "有需注意之處", "fail": "結論不被證據支撐"}
+        findings = "\n".join(
+            f"- [{finding['severity'].upper()}／{finding['category']}] {finding['issue']}"
+            f"（針對：{finding['claim'][:60]}｜證據：{finding['evidence_id']}）"
+            for finding in critique.get("findings", [])
+        ) or "- 稽核未發現實質問題"
+        critique_block = (
+            f"\n## Critic Review\n**{verdict_labels.get(critique['verdict'], critique['verdict'])}**"
+            f"　信心 {critique['original_confidence']} → {critique['adjusted_confidence']}\n\n"
+            f"{critique['summary']}\n\n{findings}\n"
+        )
     history = next((item for item in evidence if item.data_type == "price_history"), None)
     history_block = ""
     if history is not None:
@@ -521,7 +583,7 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
             f"／價格位於區間 {window['percentile_in_range']}% 分位"
             for label, window in history.content["windows"].items()
         ) + f"\n- 資料來源：{history.evidence_id}（{history.content['rows']} 個交易日）\n"
-    (output_dir / "report.md").write_text(f"# {result['coin']} Market Research\n\n## Question\n{question}\n\n## Stance\n{stance_block}\n## Market Judgment\n{reasoning['market_judgment']}\n{history_block}\n## Facts\n" + "\n".join(f"- {x}" for x in reasoning["facts"]) + "\n\n## Inferences\n" + "\n".join(f"- {x}" for x in reasoning["inferences"]) + f"\n\n## Conclusion\n{reasoning['conclusion']}\n\n## Confidence\n{reasoning['confidence']}\n\n## Indicators\n" + indicator_lines + "\n\n## Counter Evidence\n" + "\n".join(f"- {x}" for x in reasoning["counter_evidence"]) + "\n\n## Evidence Sources\n" + sources + "\n\n## Next Observations\n" + "\n".join(f"- {x}" for x in reasoning["observation_points"]) + "\n\n## Risks and Limitations\n" + "\n".join(f"- {x}" for x in result["risk_factors"]) + "\n\n_This is research support, not investment advice._\n", encoding="utf-8")
+    (output_dir / "report.md").write_text(f"# {result['coin']} Market Research\n\n## Question\n{question}\n\n## Stance\n{stance_block}\n## Market Judgment\n{reasoning['market_judgment']}\n{history_block}\n## Facts\n" + "\n".join(f"- {x}" for x in reasoning["facts"]) + "\n\n## Inferences\n" + "\n".join(f"- {x}" for x in reasoning["inferences"]) + f"\n\n## Conclusion\n{reasoning['conclusion']}\n{critique_block}\n## Confidence\n{reasoning['confidence']}\n\n## Indicators\n" + indicator_lines + "\n\n## Counter Evidence\n" + "\n".join(f"- {x}" for x in reasoning["counter_evidence"]) + "\n\n## Evidence Sources\n" + sources + "\n\n## Next Observations\n" + "\n".join(f"- {x}" for x in reasoning["observation_points"]) + "\n\n## Risks and Limitations\n" + "\n".join(f"- {x}" for x in result["risk_factors"]) + "\n\n_This is research support, not investment advice._\n", encoding="utf-8")
     (output_dir / "evidence.json").write_text(json.dumps([asdict(item) for item in evidence], indent=2), encoding="utf-8")
     skipped = [entry for entry in collection_log if "skipped" in entry]
     (output_dir / "execution_log.json").write_text(json.dumps({
@@ -531,13 +593,21 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
             "budget_seconds": time_budget_seconds,
             "llm_seconds_remaining_at_decision": llm_seconds_remaining,
             "sources_skipped_by_watchdog": skipped,
+            "phase_ceilings_seconds": {
+                "collection": COLLECTION_PHASE_SECONDS,
+                "reasoning": REASONING_PHASE_SECONDS,
+                "critic": CRITIC_PHASE_SECONDS,
+            },
+            "phase_actual_ms": phase_timings,
         },
+        "collection_agents": agent_report,
         "steps": [
             {"name": "parse_input", "status": "success"},
             {"name": "collect_evidence", "status": "degraded" if skipped else "success", "details": collection_log},
             {"name": "calculate_indicators", "status": "success"},
             {"name": "validate_evidence", "status": "success", "error_count": 0},
             {"name": "llm_reasoning", "status": llm_status, **llm_info},
+            {"name": "critic_review", "status": critic_status, **llm_info},
             {"name": "generate_report", "status": "success"},
         ],
         "duration_ms": round((time.perf_counter() - started) * 1000, 2),

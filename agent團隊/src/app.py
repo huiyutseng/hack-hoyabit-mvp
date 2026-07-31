@@ -114,6 +114,12 @@ tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:var(--surface)}
 td.pos,.up{color:var(--ok);font-weight:800}td.neg,.down{color:var(--bad);font-weight:800}
 .tabs a.tab{text-decoration:none;display:inline-flex;align-items:center}
 .lede{margin-top:6px;padding-left:11px;border-left:2px solid var(--brand-line);color:var(--ink-2);font-size:13px;line-height:1.7}
+.finding{background:#fff;border:1px solid var(--line);border-left:3px solid var(--line-2);border-radius:12px;padding:13px 15px;margin-bottom:10px}
+.finding.high{border-left-color:var(--bad)}.finding.medium{border-left-color:var(--warn)}.finding.low{border-left-color:var(--ok)}
+.finding-head{display:flex;align-items:center;gap:9px;margin-bottom:6px;font-size:14px}
+.finding .sev{display:inline-grid;place-items:center;min-width:22px;height:22px;padding:0 6px;border-radius:7px;background:var(--line);color:var(--ink-2);font-size:11px;font-weight:900}
+.finding.high .sev{background:var(--bad-soft);color:var(--bad)}.finding.medium .sev{background:var(--warn-soft);color:var(--warn)}.finding.low .sev{background:var(--ok-soft);color:var(--ok)}
+.finding-issue{color:var(--ink-2);line-height:1.75;font-size:14px}
 .digest{display:grid;gap:14px}.digest-item{background:#fff;border:1px solid var(--line);border-left:3px solid var(--brand-line);border-radius:12px;padding:15px 17px}
 .digest-item h4{margin:0 0 8px;font-size:15px;font-weight:900;letter-spacing:-.01em}.digest-item p{margin:0;color:var(--ink-2);line-height:1.85;font-size:14px}
 .digest-takeaway{margin:0 0 14px;padding:13px 16px;border-radius:12px;background:var(--surface-2);border:1px solid var(--brand-line);color:var(--brand-ink);font-weight:800;line-height:1.7;font-size:14px}
@@ -437,7 +443,7 @@ def _home_page() -> str:
     與買進持有並列比較，並誠實標示樣本數限制。</div></div>
     <a class="back" href="/backtest?coin=ETH">查看回測結果 →</a></section></main>
     <div class="loading" id="loading" role="status"><div><div class="spinner"></div>
-    <div class="loading-title">Agent 正在研究市場</div><div class="loading-copy">蒐集資料、驗證 Evidence 並進行 Gemini 推理，通常約 10–30 秒。</div></div></div>
+    <div class="loading-title">Agent 正在研究市場</div><div class="loading-copy">六個領域 Agent 平行蒐集資料並爬取新聞全文，接著整理成報告，最後由 Critic 獨立稽核。通常約 30–60 秒。</div></div></div>
     <script>document.getElementById("research-form").addEventListener("submit",function(){{
     document.getElementById("loading").classList.add("show");this.querySelector("button").disabled=true;}});</script></body></html>"""
 
@@ -506,6 +512,7 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
         "calculate_indicators": "計算市場指標",
         "validate_evidence": "驗證證據完整性",
         "llm_reasoning": "Gemini 結構化推理",
+        "critic_review": "Critic 獨立稽核",
         "generate_report": "產生研究報告",
     }
     steps = "".join(
@@ -719,6 +726,43 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
         "其餘僅有標題。導言不等於全文，數字與細節請點開原文確認。"
     )
 
+    critique = result.get("critique") or {}
+    critic_step = next((step for step in execution["steps"] if step["name"] == "critic_review"), {})
+    verdict_labels = {"pass": ("通過", ""), "concerns": ("有需注意之處", " mid"), "fail": ("結論不被證據支撐", " low")}
+    verdict_text, verdict_class = verdict_labels.get(critique.get("verdict"), ("未執行", " mid"))
+    severity_labels = {"high": "高", "medium": "中", "low": "低"}
+    critic_findings = "".join(
+        f'<div class="finding {html.escape(str(finding.get("severity", "low")))}">'
+        f'<div class="finding-head"><span class="sev">{severity_labels.get(finding.get("severity"), "低")}</span>'
+        f'<strong>{html.escape(str(finding.get("category", "")))}</strong>'
+        f'{linkify(str(finding.get("evidence_id", "")))}</div>'
+        f'<div class="finding-issue">{html.escape(str(finding.get("issue", "")))}</div>'
+        f'<div class="src-meta">針對：{html.escape(str(finding.get("claim", ""))[:120])}</div></div>'
+        for finding in critique.get("findings") or []
+    ) or '<div class="muted">稽核未發現實質問題。</div>'
+
+    agents_report = execution.get("collection_agents") or []
+    agent_rows = "".join(
+        f'<tr><td><strong>{html.escape(str(agent.get("label", "")))}</strong>'
+        f'<div class="src-meta">{html.escape(str(agent.get("agent", "")))}</div></td>'
+        f'<td>{html.escape("、".join(agent.get("sources") or []))}</td>'
+        f'<td>{agent.get("duration_ms", 0):,.0f} ms</td>'
+        f'<td>{html.escape("、".join(entry.split(":", 1)[1] for entry in agent.get("log") or []))}</td></tr>'
+        for agent in sorted(agents_report, key=lambda item: -item.get("duration_ms", 0))
+    )
+    phase_ceilings = (execution.get("time_budget") or {}).get("phase_ceilings_seconds") or {}
+    phase_actual = (execution.get("time_budget") or {}).get("phase_actual_ms") or {}
+    phase_names = {"collection": "① 蒐集資料（含全文爬取）", "reasoning": "② 整理資料與產出報告", "critic": "③ Critic 稽核"}
+    phase_rows = "".join(
+        f'<tr><td><strong>{html.escape(name)}</strong></td>'
+        f'<td>{phase_ceilings.get(key, 0) / 60:.0f} 分鐘</td>'
+        f'<td>{phase_actual.get(key + "_ms", 0) / 1000:.1f} 秒</td>'
+        f'<td>{(phase_actual.get(key + "_ms", 0) / 1000) / phase_ceilings.get(key, 1) * 100:.1f}%</td></tr>'
+        for key, name in phase_names.items()
+    )
+    news_fulltext_count = ((next((item for item in evidence if item["data_type"] == "news"), None) or {})
+                           .get("content") or {}).get("fulltext_count", 0)
+
     stance = result.get("stance") or {}
     stance_class = {"bullish": " up", "bearish": " down"}.get(stance.get("stance"), "")
     stance_chip = (
@@ -886,6 +930,14 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     <div><h3 class="sec-title">資料來源</h3><div class="sec-sub">Sources</div></div>
     <span class="meta-chip" style="margin-left:auto">{len(evidence)} 筆</span></div>
     <ul class="src-list">{source_items}</ul></article>
+    <article class="insight-block sec accent"><div class="sec-head"><div class="sec-num">7</div>
+    <div><h3 class="sec-title">獨立稽核</h3><div class="sec-sub">Critic review</div></div>
+    <span class="conf-badge{verdict_class}">{html.escape(verdict_text)}</span></div>
+    {f'<p style="margin:0 0 14px;line-height:1.8;color:var(--ink)">{html.escape(str(critique.get("summary", "")))}</p>' if critique else ''}
+    {f'<div class="metric-sub" style="margin-bottom:14px">信心經稽核調整：{critique.get("original_confidence")} → <strong>{critique.get("adjusted_confidence")}</strong></div>' if critique else f'<div class="muted" style="margin-bottom:14px">本次未執行稽核（{html.escape(str(critic_step.get("status", "unknown")))}）。稽核為獨立的第二次 LLM 呼叫，配額不足或逾時會自動略過，報告其餘部分不受影響。</div>'}
+    {critic_findings if critique else ''}
+    <div class="metric-sub" style="margin-top:14px">稽核 agent 只能標註問題與下調信心，<strong>不能改寫結論</strong> ——
+    會改寫的稽核等於第二個分析師，讀者就失去了獨立檢查。</div></article>
     <div class="disclaimer"><strong>研究聲明</strong><span>本報告僅供研究與展示用途，不構成投資建議、買賣指令或任何形式的財務承諾。請搭配完整 Evidence 與自身風險承受度獨立判斷。</span></div>
     <details><summary>查看原始 report.md 內容</summary><pre class="raw">{html.escape(report)}</pre></details></section>
     <section class="panel tab-panel" id="charts" role="tabpanel" hidden>
@@ -967,6 +1019,17 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     ／LLM 判斷時剩餘 {time_budget.get('llm_seconds_remaining_at_decision', 'N/A')} 秒
     ／watchdog 跳過 {len(time_budget.get('sources_skipped_by_watchdog') or [])} 個來源</div></div>
     <div><div class="metric-label">總執行時間</div><div class="run-time">{duration_seconds} 秒</div></div></div>
+    <article class="insight-block" style="margin-bottom:16px"><span class="section-tag">Phase budget</span>
+    <h3>三階段時間預算</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:10px">每個階段做完就進入下一階段，上限只是天花板而非目標。</div>
+    <div class="table-wrap"><table><thead><tr><th>階段</th><th>上限</th><th>實際耗時</th><th>用掉比例</th></tr></thead>
+    <tbody>{phase_rows}</tbody></table></div></article>
+    <article class="insight-block" style="margin-bottom:16px"><span class="section-tag">Parallel collection agents</span>
+    <h3>平行蒐集 Agent（{len(agents_report)} 個領域同時執行）</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:10px">各 agent 獨立負責一個研究面向並同時執行，
+    因此總耗時等於最慢的 agent，而不是所有來源的加總。本次新聞面完成 {news_fulltext_count} 篇全文爬取。</div>
+    <div class="table-wrap"><table><thead><tr><th>Agent</th><th>負責來源</th><th>耗時</th><th>結果</th></tr></thead>
+    <tbody>{agent_rows}</tbody></table></div></article>
     <div class="muted" style="margin-bottom:14px">來源收集結果：{html.escape("、".join(execution.get("collection") or []))}</div>
     <div class="steps">{steps}</div><details><summary>查看原始 Execution Log</summary>
     <pre class="raw">{html.escape(json.dumps(execution, ensure_ascii=False, indent=2))}</pre></details></section></main>
@@ -1228,6 +1291,7 @@ class Handler(BaseHTTPRequestHandler):
                 # The 5-year CSV is local and free: always use it for long-horizon context, while
                 # the live market adapter keeps supplying the 14-day series the indicators run on.
                 history_path=history_path if history_path.is_file() else None,
+                fulltext=True,
             )
         except AgentInputError as error:
             self._send(
