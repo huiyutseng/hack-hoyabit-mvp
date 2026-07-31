@@ -384,6 +384,28 @@ def _offline_reasoning(result: dict, evidence: list, reason: str = "LLM disabled
     }
 
 
+# Raw numeric series exist for the charts, not for the model: 337 individual closes tell it nothing
+# the derived return/RSI/window stats do not, while costing a large share of the prompt. Textual
+# lists (news items, social posts) are deliberately NOT stripped -- those carry the actual content.
+_LLM_OMITTED_SERIES = ("prices", "volumes", "dates", "history", "fear_greed_history", "equity_curve")
+
+
+def _llm_evidence_payload(evidence: list) -> list[dict]:
+    """Evidence as sent to the model, with long numeric series replaced by a point count."""
+    payload = []
+    for item in evidence:
+        record = asdict(item)
+        content = dict(record.get("content") or {})
+        for key in _LLM_OMITTED_SERIES:
+            series = content.get(key)
+            if isinstance(series, list) and len(series) > 12:
+                content[key] = f"<{len(series)} points omitted from prompt; charted from evidence.json>"
+        record["content"] = content
+        record.pop("content_reference", None)  # duplicates content; doubles the cost of every record
+        payload.append(record)
+    return payload
+
+
 def _price_history_evidence(coin: str, history_path: Path):
     """Multi-year daily closes as their own evidence record, separate from the 14-day live market.
 
@@ -458,7 +480,7 @@ def run(coin: str, question: str, output_dir: Path, live: bool = False, use_llm:
         )
     elif use_llm:
         try:
-            llm_result = analyze_with_llm(coin, question, [asdict(item) for item in evidence])
+            llm_result = analyze_with_llm(coin, question, _llm_evidence_payload(evidence))
             unknown = set(llm_result.get("cited_evidence_ids", [])) - set(result["evidence_ids"])
             if unknown:
                 raise ValueError(f"LLM cited unknown evidence IDs: {sorted(unknown)}")

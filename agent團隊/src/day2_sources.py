@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
+from html import unescape
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
@@ -290,21 +292,75 @@ def fetch_defillama_tvl(coin: str = "ETH", days: int = 90) -> Evidence:
     )
 
 
-def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None) -> Evidence:
-    """Fetch a small RSS sample using only Python standard library."""
+# Google News search gives per-coin coverage but its <description> is only a repeat of the headline
+# as a link, so it can never yield more than title-level information. These publisher feeds carry a
+# real 1-3 sentence lede in <description>, which is what lifts the summary above headline level.
+NEWS_LEDE_FEEDS = (
+    ("Cointelegraph", "https://cointelegraph.com/rss"),
+    ("Decrypt", "https://decrypt.co/feed"),
+)
+_NEWS_LEDE_MAX_CHARS = 420
+
+
+def _coin_aliases(coin: str) -> tuple[str, ...]:
+    names = {"BTC": ("bitcoin",), "ETH": ("ethereum", "ether"), "SOL": ("solana",),
+             "BNB": ("binance coin", "bnb chain"), "XRP": ("ripple",)}
+    return (coin.lower(),) + names.get(coin.upper(), ())
+
+
+def _mentions_coin(text: str, coin: str) -> bool:
+    lowered = text.lower()
+    return any(alias in lowered for alias in _coin_aliases(coin))
+
+
+def fetch_news_rss(coin: str = "ETH", feed_url: str | None = None, limit: int = 5) -> Evidence:
+    """Recent news, preferring articles that ship a lede over headline-only search results.
+
+    Publisher feeds are best-effort enrichment: each one is tried independently and a failure just
+    means fewer summarised articles, never a failed news fetch, because Google News still provides
+    the coin-specific coverage that the general publisher feeds cannot guarantee.
+    """
+    coin = coin.upper()
     feed_url = feed_url or f"https://news.google.com/rss/search?q={quote(coin)}%20crypto"
+
+    items: list[dict] = []
+    seen_titles: set[str] = set()
+    for publisher, url in NEWS_LEDE_FEEDS:
+        try:
+            for entry in _parse_feed_entries(_get_bytes(url, timeout=6), limit=25):
+                text = f"{entry['title']} {entry.get('summary', '')}"
+                if not entry["title"] or not _mentions_coin(text, coin):
+                    continue
+                if entry["title"].lower() in seen_titles:
+                    continue
+                seen_titles.add(entry["title"].lower())
+                items.append({**entry, "publisher": publisher, "has_summary": bool(entry.get("summary"))})
+        except Exception:
+            continue
+
     request = Request(feed_url, headers={"User-Agent": "agent-team-mvp/0.1"})
     with urlopen(request, timeout=8) as response:
         root = ElementTree.fromstring(response.read())
-    items = []
-    for item in root.findall(".//item")[:5]:
-        items.append({"title": item.findtext("title", ""), "url": item.findtext("link", ""), "published": item.findtext("pubDate", "")})
+    search_items = []
+    for item in root.findall(".//item")[:limit]:
+        title = item.findtext("title", "")
+        if title.lower() in seen_titles:
+            continue
+        search_items.append({
+            "title": title, "url": item.findtext("link", ""), "published": item.findtext("pubDate", ""),
+            "summary": "", "publisher": item.findtext("source", "") or "Google News", "has_summary": False,
+        })
+    # Lede-carrying articles lead; the search feed tops the list up to `limit` for coverage.
+    items = (items[:limit] + search_items)[:limit]
     if not items:
         raise ValueError("RSS returned no articles")
+
+    with_summary = sum(1 for item in items if item["has_summary"])
     return Evidence(
-        "EV-NEWS-001", "Google News RSS", feed_url, datetime.now(timezone.utc).isoformat(),
-        "news", coin.upper(), "14d", {"items": items}, 0.60,
-        {"feed_url": feed_url, "article_count": len(items), "items": items}, f"Recent news context for {coin.upper()}"
+        "EV-NEWS-001", "Google News RSS + publisher feeds", feed_url, datetime.now(timezone.utc).isoformat(),
+        "news", coin, "14d", {"items": items, "summarised_count": with_summary}, 0.60,
+        {"feed_url": feed_url, "article_count": len(items), "with_lede": with_summary, "items": items},
+        f"Recent news context for {coin}"
     )
 
 
@@ -314,16 +370,32 @@ def _get_bytes(url: str, timeout: int = 8) -> bytes:
         return response.read()
 
 
+def _strip_html(raw: str, max_chars: int = 420) -> str:
+    """Reduce a feed summary to plain text: feeds wrap ledes in markup and entity escapes."""
+    text = re.sub(r"<[^>]+>", " ", raw or "")
+    text = unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_chars:
+        return text
+    # Prefer cutting at a sentence end so the lede does not stop mid-clause.
+    cut = text[:max_chars]
+    boundary = max(cut.rfind("。"), cut.rfind("! "), cut.rfind("? "), cut.rfind(". "))
+    return (cut[: boundary + 1] if boundary > max_chars * 0.5 else cut).strip() + "…"
+
+
 def _parse_feed_entries(raw: bytes, limit: int = 5) -> list[dict]:
     """Parse either RSS 2.0 (<item>) or Atom (<entry>) into a common shape.
 
-    Both are needed: Ethereum/Solana publish RSS while Bitcoin Optech publishes Atom.
+    Both are needed: Ethereum/Solana publish RSS while Bitcoin Optech publishes Atom. `summary` is
+    the article lede when the feed provides one and an empty string when it does not, so callers
+    can tell headline-only sources from ones carrying real content.
     """
     root = ElementTree.fromstring(raw)
     entries = [{
         "title": (item.findtext("title") or "").strip(),
         "url": (item.findtext("link") or "").strip(),
         "published": (item.findtext("pubDate") or "").strip(),
+        "summary": _strip_html(item.findtext("description") or ""),
     } for item in root.findall(".//item")[:limit]]
     if entries:
         return entries
@@ -333,6 +405,9 @@ def _parse_feed_entries(raw: bytes, limit: int = 5) -> list[dict]:
             "title": (entry.findtext(f"{ATOM_NS}title") or "").strip(),
             "url": (link.get("href") if link is not None else "") or "",
             "published": (entry.findtext(f"{ATOM_NS}updated") or entry.findtext(f"{ATOM_NS}published") or "").strip(),
+            "summary": _strip_html(
+                entry.findtext(f"{ATOM_NS}summary") or entry.findtext(f"{ATOM_NS}content") or ""
+            ),
         })
     return entries
 

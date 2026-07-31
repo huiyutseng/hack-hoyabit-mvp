@@ -9,11 +9,13 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
+from .backtest import compare_variants
 from .errors import AgentInputError
 from .llm import configured_provider, llm_is_configured, llm_runtime_info
+from .ohlcv import load_ohlcv
 from .orchestrator import run, run_comparison
 
 
@@ -109,7 +111,9 @@ tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:var(--surface)}
 .stance em{font-style:normal;font-size:10px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;opacity:.72;margin-top:3px}
 .stance.up{background:var(--ok-soft);color:var(--ok);border:1px solid var(--ok-line)}.stance.down{background:var(--bad-soft);color:var(--bad);border:1px solid var(--bad-line)}
 .stance-basis{flex:1;min-width:240px;line-height:1.6}.stance-basis strong{font-size:15px}
-td.pos{color:var(--ok);font-weight:800}td.neg{color:var(--bad);font-weight:800}
+td.pos,.up{color:var(--ok);font-weight:800}td.neg,.down{color:var(--bad);font-weight:800}
+.tabs a.tab{text-decoration:none;display:inline-flex;align-items:center}
+.lede{margin-top:6px;padding-left:11px;border-left:2px solid var(--brand-line);color:var(--ink-2);font-size:13px;line-height:1.7}
 .digest{display:grid;gap:14px}.digest-item{background:#fff;border:1px solid var(--line);border-left:3px solid var(--brand-line);border-radius:12px;padding:15px 17px}
 .digest-item h4{margin:0 0 8px;font-size:15px;font-weight:900;letter-spacing:-.01em}.digest-item p{margin:0;color:var(--ink-2);line-height:1.85;font-size:14px}
 .digest-takeaway{margin:0 0 14px;padding:13px 16px;border-radius:12px;background:var(--surface-2);border:1px solid var(--brand-line);color:var(--brand-ink);font-weight:800;line-height:1.7;font-size:14px}
@@ -263,15 +267,18 @@ _DIGEST_SCHEMA = {
     "additionalProperties": False,
 }
 _DIGEST_INSTRUCTIONS = (
-    "你是加密貨幣市場研究員。以下是針對 {coin} 蒐集到的新聞標題、社群討論與官方公告，每則都有編號。\n"
+    "你是加密貨幣市場研究員。以下是針對 {coin} 蒐集到的新聞、社群討論與官方公告，每則都有編號，"
+    "並可能附上該則的導言（lede 欄位，為原文開頭 1-3 句）。\n"
     "請用繁體中文，為 news / social / announcement 三組各自產出重點整理：\n"
     "1. sections：依主題分組（每組 2-4 個主題），每個主題的 summary 要 2-4 句、具體說明該主題在講什麼、"
     "牽涉哪些機構或數字、對 {coin} 的意義，不要只是把標題翻譯或複述。\n"
     "2. source_numbers：列出該主題引用到的項目編號。\n"
     "3. takeaway：一句話總結該組整體訊號。\n"
-    "重要限制：你只拿得到標題與發佈時間，沒有內文。只能陳述標題明確傳達或可合理推得的內容，"
-    "不確定的地方要寫成推測（例如「標題顯示…，但未說明細節」），絕對不要編造數字、引述或事件。"
-    "若某一組沒有資料，該組 sections 回空陣列、takeaway 寫「本次無資料」。\n\n"
+    "資料限制與誠實要求：有 lede 的項目，請優先根據 lede 的實際內容撰寫，可以引用其中出現的數字、"
+    "機構名稱與事件；沒有 lede 的項目只有標題，只能陳述標題明確傳達或可合理推得的內容，"
+    "並把不確定處寫成推測（例如「標題顯示…，但未說明細節」）。無論如何都不要編造 lede 與標題以外的"
+    "數字、引述或事件；也不要假裝讀過全文。若某一組沒有資料，該組 sections 回空陣列、"
+    "takeaway 寫「本次無資料」。\n\n"
 )
 
 
@@ -387,6 +394,11 @@ def _whale_record_snapshot(coin: str, fetched_at: str, wallets: list[dict]) -> N
         pass
 
 
+def _metric(value, suffix: str = "") -> str:
+    """Render a metric value, or N/A when the source did not provide one."""
+    return "N/A" if value is None else f"{html.escape(str(value))}{suffix}"
+
+
 def _confidence_level(confidence: float) -> tuple[str, str]:
     """Map a 0~1 confidence into a (Chinese label, CSS modifier) pair."""
     if confidence >= 0.7:
@@ -417,7 +429,13 @@ def _home_page() -> str:
     <div class="feature-row"><span class="feature">Evidence ID 可追溯</span><span class="feature">九類資料來源</span>
     <span class="feature">總經與官方公告</span><span class="feature">雙幣比較</span>
     <span class="feature">API 失敗 fallback</span><span class="feature">逾時 watchdog</span>
-    <span class="feature">非投資建議</span></div></section></main>
+    <span class="feature">非投資建議</span></div></section>
+    <section class="panel" style="margin-top:18px;display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap">
+    <div><div class="report-kicker">Strategy backtest</div>
+    <h2 style="margin:7px 0 6px">Vegas 通道策略的歷史表現</h2>
+    <div class="muted" style="font-size:14px;line-height:1.7">用 5 年日線資料逐根重放進出場規則，
+    與買進持有並列比較，並誠實標示樣本數限制。</div></div>
+    <a class="back" href="/backtest?coin=ETH">查看回測結果 →</a></section></main>
     <div class="loading" id="loading" role="status"><div><div class="spinner"></div>
     <div class="loading-title">Agent 正在研究市場</div><div class="loading-copy">蒐集資料、驗證 Evidence 並進行 Gemini 推理，通常約 10–30 秒。</div></div></div>
     <script>document.getElementById("research-form").addEventListener("submit",function(){{
@@ -425,8 +443,7 @@ def _home_page() -> str:
 
 
 def _result_page(result: dict, report: str, evidence: list[dict], execution: dict) -> str:
-    def metric(value, suffix=""):
-        return "N/A" if value is None else f"{html.escape(str(value))}{suffix}"
+    metric = _metric
 
     def clock(value) -> str:
         """Trim an ISO timestamp to minutes so tooltips, tables and captions stay readable.
@@ -564,10 +581,19 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
 
     news_item = next((item for item in evidence if item["data_type"] == "news"), None)
     news_articles = (news_item["content"].get("items") if news_item else None) or []
+    def feed_row(entry: dict) -> str:
+        lede = entry.get("summary") or ""
+        publisher = entry.get("publisher") or ""
+        meta = "　·　".join(part for part in (publisher, entry.get("published", "")) if part)
+        return (
+            f'<li><a href="{html.escape(entry["url"], quote=True)}" target="_blank" rel="noopener">{html.escape(entry["title"])}</a>'
+            f'<div class="src-meta">{html.escape(meta)}</div>'
+            + (f'<div class="lede">{html.escape(lede)}</div>' if lede else "")
+            + "</li>"
+        )
+
     news_rows = "".join(
-        f'<li><a href="{html.escape(article["url"], quote=True)}" target="_blank" rel="noopener">{html.escape(article["title"])}</a>'
-        f'<span class="muted"> — {html.escape(article.get("published", ""))}</span></li>'
-        for article in news_articles if article.get("url")
+        feed_row(article) for article in news_articles if article.get("url")
     ) or "<li>暫無新聞資料。</li>"
 
     social_item = next((item for item in evidence if item["data_type"] == "social"), None)
@@ -617,9 +643,7 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     announcement_item = next((item for item in evidence if item["data_type"] == "announcement"), None)
     announcement_content = (announcement_item or {}).get("content") or {}
     announcement_rows = "".join(
-        f'<li><a href="{html.escape(entry["url"], quote=True)}" target="_blank" rel="noopener">{html.escape(entry["title"])}</a>'
-        f'<span class="muted"> — {html.escape(entry.get("published", ""))}</span></li>'
-        for entry in (announcement_content.get("items") or []) if entry.get("url")
+        feed_row(entry) for entry in (announcement_content.get("items") or []) if entry.get("url")
     ) or "<li>官方公告來源本次不可用。</li>"
 
     # Headlines are all the collectors store (no article bodies), so the digest reorganises and
@@ -627,23 +651,29 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     # trailing source markers, keeping the prose free of inline links.
     digest_sources = {
         "news": [
-            {"n": index, "title": article["title"], "published": article.get("published", ""), "url": article["url"]}
+            {"n": index, "title": article["title"], "published": article.get("published", ""),
+             "url": article["url"], "lede": article.get("summary", "")}
             for index, article in enumerate((a for a in news_articles if a.get("url")), 1)
         ],
         "social": [
             {"n": index, "title": (post.get("title") or post.get("text") or "")[:200],
-             "published": post.get("published", ""), "url": post.get("url", "")}
+             "published": post.get("published", ""), "url": post.get("url", ""), "lede": ""}
             for index, post in enumerate(social_posts, 1)
         ],
         "announcement": [
-            {"n": index, "title": entry["title"], "published": entry.get("published", ""), "url": entry["url"]}
+            {"n": index, "title": entry["title"], "published": entry.get("published", ""),
+             "url": entry["url"], "lede": entry.get("summary", "")}
             for index, entry in enumerate((e for e in (announcement_content.get("items") or []) if e.get("url")), 1)
         ],
     }
     digest, digest_error = _summarize_sources(result["coin"], {
-        group: [{"n": item["n"], "title": item["title"], "published": item["published"]} for item in items]
+        group: [
+            {key: value for key, value in item.items() if key != "url" and (key != "lede" or value)}
+            for item in items
+        ]
         for group, items in digest_sources.items()
     })
+    lede_count = sum(1 for item in digest_sources["news"] + digest_sources["announcement"] if item["lede"])
 
     def digest_ref(group: str, number) -> str:
         item = next((entry for entry in digest_sources[group] if entry["n"] == number), None)
@@ -685,8 +715,8 @@ def _result_page(result: dict, report: str, evidence: list[dict], execution: dic
     social_digest = digest_html("social", social_rows, "本次沒有取得社群資料。")
     announcement_digest = digest_html("announcement", announcement_rows, "官方公告來源本次不可用。")
     digest_note = (
-        "摘要由 AI 依據下列標題與發佈時間整理，資料來源僅收錄標題（未抓取全文），"
-        "因此摘要呈現的是標題層級的重點與其推論，細節請點開原文確認。"
+        f"摘要由 AI 依據各則的標題與導言整理，本次 {lede_count} 則附有原文導言（媒體 feed 提供的前 1-3 句），"
+        "其餘僅有標題。導言不等於全文，數字與細節請點開原文確認。"
     )
 
     stance = result.get("stance") or {}
@@ -1019,8 +1049,153 @@ def _comparison_page(payload: dict) -> str:
     </section></main></body></html>"""
 
 
+_BACKTEST_CACHE: dict[str, dict] = {}
+
+
+def _backtest_payload(coin: str) -> dict:
+    """Run (or reuse) the walk-forward backtest for one coin.
+
+    The replay takes a couple of seconds per coin, so results are memoised per process and keyed by
+    the CSV's modification time -- editing the data file invalidates the entry instead of silently
+    serving a stale run.
+    """
+    csv_path = Path("data") / f"{coin}.csv"
+    if not csv_path.is_file():
+        raise AgentInputError(f"找不到 {coin} 的歷史資料檔（data/{coin}.csv）")
+    key = f"{coin}:{csv_path.stat().st_mtime_ns}"
+    if key not in _BACKTEST_CACHE:
+        rows = load_ohlcv(csv_path, coin, days=None)
+        dates = [row["date"] for row in rows]
+        _BACKTEST_CACHE[key] = {
+            "coin": coin, "variants": compare_variants(rows, dates), "source": str(csv_path),
+        }
+    return _BACKTEST_CACHE[key]
+
+
+def _backtest_page(payload: dict) -> str:
+    coin = payload["coin"]
+    variants = payload["variants"]
+    primary = variants[0]
+    window = primary["window"]
+
+    def metric_card(label: str, value: str, sub: str = "") -> str:
+        return (f'<div class="card"><div class="metric-label">{label}</div>'
+                f'<div class="metric-value">{value}</div>'
+                + (f'<div class="metric-sub">{sub}</div>' if sub else "") + "</div>")
+
+    def signed(value, suffix: str = "%") -> str:
+        if value is None:
+            return "N/A"
+        return f'<span class="{"up" if value > 0 else "down" if value < 0 else ""}">{value:+,.2f}{suffix}</span>'
+
+    variant_rows = "".join(
+        f"<tr><td><strong>{html.escape(variant['label'])}</strong></td>"
+        f"<td>{variant['trade_count']}</td>"
+        f"<td>{_metric(variant['win_rate_pct'], '%')}</td>"
+        f"<td>{signed(variant['strategy_return_pct'])}</td>"
+        f"<td>{signed(variant['buy_hold_return_pct'])}</td>"
+        f"<td>{signed(variant['excess_return_pct'])}</td>"
+        f"<td>{signed(variant['max_drawdown_pct'])}</td>"
+        f"<td>{_metric(variant['exposure_pct'], '%')}</td></tr>"
+        for variant in variants
+    )
+    exit_labels = {"take_profit": "策略停利", "reverse": "反向訊號平倉", "end_of_data": "資料結束強制平倉"}
+    trade_rows = "".join(
+        f"<tr><td>{html.escape(trade['entry_date'])} → {html.escape(trade['exit_date'])}</td>"
+        f"<td>{'做多' if trade['side'] == 'long' else '做空'}</td>"
+        f"<td>{trade['entry_price']:,.2f}</td><td>{trade['exit_price']:,.2f}</td>"
+        f"<td>{trade['bars_held']} 天</td>"
+        f"<td>{signed(trade['return_pct'])}</td>"
+        f"<td>{html.escape(exit_labels.get(trade['exit_reason'], trade['exit_reason']))}</td></tr>"
+        for trade in primary["trades"]
+    ) or '<tr><td colspan="7" class="muted">此變體在測試區間內沒有完成任何一筆交易。</td></tr>'
+
+    equity_chart = _interactive_chart(
+        "chart-equity",
+        [round(value, 4) for value in primary["equity_curve"]],
+        primary["equity_dates"], baseline=1.0, unit=" 倍", height=210,
+    )
+    coin_links = "".join(
+        f'<a class="tab{"" if other != coin else ""}" href="/backtest?coin={other}" '
+        f'style="{"background:var(--brand);color:#fff" if other == coin else ""}">{other}</a>'
+        for other in ("BTC", "ETH", "SOL", "BNB", "XRP")
+    )
+    return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{html.escape(coin)} 策略回測</title><style>{BASE_CSS}</style></head><body>
+    <main class="wrap"><div class="topbar"><div><span class="badge">Walk-forward 回測</span>
+    <h1 style="font-size:clamp(32px,4vw,48px)">{html.escape(coin)} 策略歷史表現</h1>
+    <div class="muted">Vegas 通道 + RSI(6) 進出場規則，於 {html.escape(window['date_start'])} 至 {html.escape(window['date_end'])} 的日線資料上逐根重放</div></div>
+    <a class="back" href="/">← 回到研究首頁</a></div>
+    <nav class="tabs" style="margin-top:26px">{coin_links}</nav>
+    <section class="panel">
+    <div class="report-head"><div><div class="report-kicker">Headline result</div>
+    <h2 style="margin:7px 0 0">策略 vs 買進持有</h2></div>
+    <div class="report-meta"><span class="meta-chip">測試 {window['test_bars']} 根日線</span>
+    <span class="meta-chip">暖身 {window['warmup_bars']} 根</span>
+    <span class="meta-chip">手續費 {primary['params']['fee_pct']}%／邊</span></div></div>
+    <div class="metrics" style="margin-top:22px">
+    {metric_card('策略報酬', signed(primary['strategy_return_pct']), '含手續費，複利計算')}
+    {metric_card('買進持有', signed(primary['buy_hold_return_pct']), '同期間、同標的')}
+    {metric_card('超額報酬', signed(primary['excess_return_pct']), '策略減去買進持有')}
+    {metric_card('交易次數', str(primary['trade_count']), f"勝率 {_metric(primary['win_rate_pct'], '%')}")}
+    </div>
+    <article class="insight-block accent" style="margin-bottom:16px">
+    <span class="section-tag">How to read this</span><h3>先看這裡：這份回測能證明什麼、不能證明什麼</h3>
+    <ul class="insight-list">
+    <li><strong>樣本數太少，不足以證明策略有效。</strong>整個測試區間只產生 {primary['trade_count']} 筆交易，
+    這個數量無法區分「策略有邊」與「運氣」。任何勝率或報酬率都應視為觀察，不是統計結論。</li>
+    <li><strong>時間框架與實際運行不同。</strong>線上 Agent 以 4H 趨勢 / 1H 執行判讀，但 EMA987 通道需要約
+    1000 根 K 棒暖身，唯一夠長的歷史是日線 CSV，因此這裡測的是「同一套規則套在日線上」的表現。</li>
+    <li><strong>已扣手續費（{primary['params']['fee_pct']}%／邊，來回 {primary['params']['fee_pct'] * 2}%），但未計滑價與資金費率。</strong>
+    低頻策略受滑價影響較小，不過實際成交價仍會比收盤價差。</li>
+    <li><strong>逐根重放，結構上不可能有前視偏誤。</strong>每一步只把「到當天為止」的 K 棒餵給策略函式，
+    當日訊號才計入，隔日才可能平倉。</li>
+    <li><strong>單一標的、單一參數、單一段歷史。</strong>切換上方幣種可以看規則在其他標的上是否一致，
+    這是最低限度的穩健性檢查，仍不等於參數穩健。</li>
+    </ul></article>
+    <article class="insight-block" style="margin-bottom:16px"><span class="section-tag">Equity curve</span>
+    <h3>資金曲線（起始 = 1.0 倍）</h3>
+    <div class="muted" style="font-size:13px;margin-bottom:6px">持倉期間逐日按收盤價計算未實現損益，空手期間為水平線；虛線為起始本金。</div>
+    {equity_chart}
+    <div class="chart-caption"><span>{html.escape(window['date_start'])} → {html.escape(window['date_end'])}
+    （{window['test_bars']} 個交易日）</span><span>移動滑鼠可顯示該日資金倍數</span></div></article>
+    <article class="insight-block" style="margin-bottom:16px"><span class="section-tag">Variants</span>
+    <h3>做多 only 與多空雙向的比較</h3>
+    <div class="table-wrap"><table><thead><tr><th>變體</th><th>交易數</th><th>勝率</th><th>策略報酬</th>
+    <th>買進持有</th><th>超額</th><th>最大回撤</th><th>持倉時間佔比</th></tr></thead><tbody>{variant_rows}</tbody></table></div>
+    <div class="metric-sub" style="margin-top:10px">現貨只能做多；多空雙向需要合約，並且會額外承擔資金費率成本（此處未計入）。
+    兩者數字相同時，代表測試期間沒有觸發任何做空進場訊號。</div></article>
+    <article class="insight-block"><span class="section-tag">Trade log</span>
+    <h3>{html.escape(primary['label'])} 的每一筆交易</h3>
+    <div class="table-wrap"><table><thead><tr><th>期間</th><th>方向</th><th>進場價</th><th>出場價</th>
+    <th>持有</th><th>報酬（含費）</th><th>出場原因</th></tr></thead><tbody>{trade_rows}</tbody></table></div>
+    <div class="metrics" style="grid-template-columns:repeat(4,1fr);margin-top:16px">
+    {metric_card('平均獲利', _metric(primary['avg_win_pct'], '%'), f"{primary['win_count']} 筆")}
+    {metric_card('平均虧損', _metric(primary['avg_loss_pct'], '%'), f"{primary['loss_count']} 筆")}
+    {metric_card('獲利因子', _metric(primary['profit_factor']), '總獲利 ÷ 總虧損')}
+    {metric_card('平均持有', _metric(primary['avg_bars_held'], ' 天'), '進場到出場')}
+    </div></article>
+    <div class="disclaimer"><strong>研究聲明</strong><span>歷史回測不代表未來績效。本頁僅用於檢驗規則在既有資料上的表現，
+    不構成投資建議、買賣指令或任何形式的財務承諾。</span></div>
+    </section></main></body></html>"""
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        route = urlparse(self.path)
+        if route.path.rstrip("/") == "/backtest":
+            coin = (parse_qs(route.query).get("coin", ["ETH"])[0] or "ETH").upper()
+            try:
+                self._send(_backtest_page(_backtest_payload(coin)))
+            except (AgentInputError, ValueError) as error:
+                self._send(
+                    f"<html lang='zh-Hant'><meta charset='utf-8'><style>{BASE_CSS}</style>"
+                    f"<main class='wrap'><section class='panel'><h1>無法產生回測</h1>"
+                    f"<p>{html.escape(str(error))}</p><a href='/'>返回首頁</a></section></main></html>",
+                    status=400,
+                )
+            return
         self._send(_home_page())
 
     def do_POST(self):
